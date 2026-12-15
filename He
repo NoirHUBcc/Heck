@@ -1,0 +1,2466 @@
+-- Luau | ragebot_hud.lua | Roblox executor runtime
+
+local repS   = cloneref(game:GetService("ReplicatedStorage"))
+local plrs   = cloneref(game:GetService("Players"))
+local runS   = cloneref(game:GetService("RunService"))
+local ws     = cloneref(game:GetService("Workspace"))
+local tweenS = cloneref(game:GetService("TweenService"))
+local uis    = cloneref(game:GetService("UserInputService"))
+local cam    = ws.CurrentCamera
+
+local lplr             = plrs.LocalPlayer
+local util             = require(repS.Modules.Utility)
+local enum             = require(repS.Modules.EnumLibrary)
+local FighterController  = require(lplr.PlayerScripts.Controllers.FighterController)
+local SpectateController = require(lplr.PlayerScripts.Controllers:WaitForChild("SpectateController"))
+
+-- ─────────────────────────────────────────────
+--  CONFIG
+-- ─────────────────────────────────────────────
+getgenv().Config = {
+    Enabled    = false,   -- toggled by the "Ragebot" switch
+    FireRate   = 0.0005,
+    Hardcore       = false, -- UI "Hardcore": skips the weapon-cooldown and FireRate gates, fires HardcoreShots rounds every Heartbeat
+    HardcoreShots  = 3,     -- rounds per Heartbeat while Hardcore is on (UI slider 1-30)
+    AlwaysBackstab = false, -- while we hold a weapon named exactly "Knife": always strike from directly behind the target's back, in Ragebot and in Melee Extender (standalone or linked)
+
+    -- "AI Ragebot" is a real, bounded decision layer, not a claim that anything can be made
+    -- unbeatable — no code can honestly promise that against every possible anti-cheat or
+    -- player. What this actually does: prioritizes a target who is mid-attack (using the same
+    -- `deflecting` signal Katana defense already reads) or near death, leans on the existing
+    -- Self Preservation hold-off a bit harder right as a deflect window opens, and briefly
+    -- raises shot volume to finish a low-health target before they can escape or heal.
+    AIRagebot = {
+        Enabled               = false,
+        FinishHealthPercent   = 25,  -- target health % at/under which the finish burst kicks in
+        FinishBurstMultiplier = 3,   -- shots-per-frame multiplier while finishing (stacks with Hardcore)
+        DefensiveHoldOff      = 0.5, -- UNCALIBRATED: extra seconds of Self Preservation hold-off when the target is mid-deflect
+    },
+    MeleeReach = {
+        Enabled        = false,
+        StrikeDistance = 3,     -- UNCALIBRATED: studs between our server position and the target while a melee swing is sent
+        StrikeHeight   = 1,     -- studs above the target root (the stock desync spot uses 1)
+        Distance       = 300,   -- melee targets are picked up to this many studs away (replaces TargetPriority.MaxDistance for melee)
+        Trigger        = "On Click", -- standalone only: "On Click" = while MouseButton1 is held, "Auto" = swing whenever an enemy is in reach
+        SwingInterval  = 0.15,  -- UNCALIBRATED: minimum seconds between standalone swings
+        Names          = { "Knife", "Katana" }, -- equipped.ViewModel.Name substrings that count as melee (both names appear in this file); the UI button appends more
+    },
+
+    -- ── SELF-PRESERVATION ──────────────────────────────────
+    -- Nothing below reduces how close the ragebot/melee reach get for a HIT: it only stops
+    -- the position spoof from running at all once something has actually gone wrong, so you
+    -- are never left exposed on the server any longer than it takes to notice.
+    Safety = {
+        Enabled         = true,
+        RetreatOnHit    = true,  -- our own Health just dropped: snap back to our real position this instant and pause spoofing
+        HoldOffTime     = 0.6,   -- UNCALIBRATED: seconds of no Orbit/Melee-Reach/desync spoofing after that happens
+        MinHealthPercent = 25,   -- 0 disables: below this % health, no Orbit/Melee-Reach/desync spoofing at all
+        HoldFire        = false, -- also skip firing while held off/low health, not just the position spoof
+    },
+    KnifeSafeHeight = 6,    -- studs above a knife user we park at (was hardcoded 6). Raise if you still get stabbed.
+
+    -- Chams material map and names are real Enum.Material values taken as data from the
+    -- reference file (Ghost=ForceField, Flat=Neon, Foil=Foil, Custom=SmoothPlastic,
+    -- Reflective=Glass), the same way the sky IDs were. Hand/Gun split reuses the plain "name
+    -- contains arm" check, since that's the one classification confirmed working for telling the
+    -- hand and the gun apart. Clothing attached to the hand that isn't named with "arm" in it
+    -- won't get the chams material — use "Log Weapon Model Parts" and send me the exact name.
+    WeaponVisuals = {
+        Hide = false, -- our own Character ONLY: body and clothing, not the weapon
+        Chams = {
+            Hand = {
+                Enabled = false, Material = "Ghost", Color = Color3.fromRGB(255, 255, 255), Transparency = 0, StripTextures = false,
+                Gradient = false, Color2 = Color3.fromRGB(255, 0, 255), GradientAnimate = false, GradientSpeed = 1,
+                Rainbow = false, RainbowSpeed = 1,
+                Pulse = false, PulseSpeed = 3,
+            },
+            Gun = {
+                Enabled = false, Material = "Ghost", Color = Color3.fromRGB(255, 255, 255), Transparency = 0, StripTextures = false,
+                Gradient = false, Color2 = Color3.fromRGB(255, 0, 255), GradientAnimate = false, GradientSpeed = 1,
+                Rainbow = false, RainbowSpeed = 1,
+                Pulse = false, PulseSpeed = 3,
+            },
+        },
+    },
+
+
+    Hazard = {
+        Enabled      = true,
+        Margin       = 8,     -- extra studs kept between our server position and any hazard edge
+        NamedRadius  = 16,    -- UNCALIBRATED: radius for projectiles/zones matched by name below
+        FireRadiusMin = 8,    -- Fire instances use max(Fire.Size, this)
+        NamePatterns = { "molotov", "grenade", "explosion", "flame", "napalm", "firebomb", "incendiary" },
+        AllowSkyHide = false, -- OFF: the sky hide was the most likely thing killing us. UNVERIFIED, turn on only to test
+        EscapeMaxShift = 60,  -- never move our server position more than this many studs to dodge a hazard
+        EscapeGroundRay = 15, -- the escape spot needs ground within this many studs below it (our level, not a drop)
+        Debug        = false, -- true = print every evade decision (mode, hazard, distances) so a death can be traced
+    },
+    TPThreat = {
+        Enabled       = true,
+        DangerRadius  = 14,   -- UNCALIBRATED: a teleport landing this close to us is treated as an immediate attack
+        RetreatTime   = 1.0,  -- seconds we keep pushing away after the panic trigger
+        RetreatSpeed  = 60,   -- studs/sec, how fast the retreat spot moves away per frame
+        HideHeight   = 300,   -- studs above our position for the sky hide
+        FireWhileHidden = false, -- shots from the hide spot are probably rejected, so hold fire by default
+        LogNewNames  = false, -- true = print every new workspace instance, to find the game's real hazard names
+    },
+    WeaponSlot = "Melee",   -- "Primary" | "Secondary" | "Melee"
+    AutoSwitch = false,     -- UI "auto switch": Primary empty/reloading -> Secondary
+    ShowStatusBar = true,
+    ShowTicker = true,
+
+    -- ── ORBIT / MOVEMENT ──────────────────────────────────
+    Orbit = {
+        Enabled  = true,
+        Radius   = 7,        -- studs from target
+        Speed    = 2.8,      -- radians/sec
+        Height   = 0,        -- Y offset from target root
+        Reverse  = false,    -- flip direction mid-fight
+    },
+
+    -- ── DESYNC RESOLVER ───────────────────────────────────
+    -- Predict where a ragebot user's real position is
+    -- by sampling multiple hitboxes per fire cycle.
+    AntiRagebot = {
+        Enabled         = true,
+        MultiHitbox     = true,   -- fire at head + torso + root simultaneously
+        PredictDesync   = true,   -- offset aim toward likely real position
+        DesyncOffsets   = {       -- sampled offset list (studs)
+            Vector3.new(0, 0,  3),
+            Vector3.new(0, 0, -3),
+            Vector3.new(3, 0,  0),
+            Vector3.new(-3,0,  0),
+            Vector3.new(0, 4,  0),
+            Vector3.new(0,-2,  0),
+        },
+        BurstCount      = 6,      -- how many offset samples per fire cycle
+        BurstDelay      = 0,      -- seconds between burst shots (0 = same frame)
+        UEHeuristic     = false,  -- damage-timing UE guess; off: it can't see the target's own shots
+    },
+
+    -- ── TARGET PRIORITY ───────────────────────────────────
+    TargetPriority = {
+        PreferRagebotters = true,   -- prefer targets detected as using ragebot
+        PreferLowHP       = false,  -- prefer lowest HP target instead of closest
+        MaxDistance       = 500,
+    },
+}
+
+-- ─────────────────────────────────────────────
+--  SHARED SCREENGUI
+-- ─────────────────────────────────────────────
+local gui = Instance.new("ScreenGui")
+gui.Name           = "NOIR_HUD"
+gui.ResetOnSpawn   = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder   = 999
+gui.Parent         = lplr.PlayerGui
+
+-- ═══════════════════════════════════════════════════════
+--  XoneScriptK — UI library (replaces the previous ElixU UI)
+-- ═══════════════════════════════════════════════════════
+local Repository = "https://raw.githubusercontent.com/SyndromeXph/XoneScriptK-Library/refs/heads/main/"
+local Library = loadstring(game:HttpGet(Repository .. "lib.luau"))()
+local SaveManager = loadstring(game:HttpGet(Repository .. "addons/SaveManager.lua"))()
+local ThemeManager = loadstring(game:HttpGet(Repository .. "addons/ThemeManager.lua"))()
+
+SaveManager:SetLibrary(Library)
+ThemeManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+
+local Toggles = Library.Toggles
+local Options = Library.Options
+
+local Watermark = Library:Watermark({
+    Text = "ElixU | tech",
+    Position = UDim2.fromOffset(10, 110),
+    IconPosition = "left",
+    IconSize = 16,
+    Draggable = true
+});
+
+local Window = Library:CreateWindow({
+    Title = "ElixU",
+    Size = UDim2.fromOffset(550, 555)
+});
+
+local Preview = Library:PreviewWindow({
+    Title = "Preview",
+    Width = 240,
+    Height = 277,
+    BindTab = "Visuals"
+});
+Preview:PositionNextTo(Window);
+Preview:SyncWithWindow(Window);
+
+local Tabs = {
+    Rage     = Window:AddTab("rage"),
+    Melee    = Window:AddTab("melee"),
+    Safety   = Window:AddTab("safety"),
+    Visuals  = Window:AddTab("visuals"),
+    Misc     = Window:AddTab("misc"),
+    Settings = Window:AddTab("Settings")
+};
+
+-- ── State the ragebot logic reads ───────────────────────
+local lastWeaponChange = 0   -- tick() of the last manual weapon pick, so auto switch doesn't read a stale equipped item
+local lastAutoSwitchAt = 0   -- last time auto switch actually switched (ticker reads this)
+local lastAutoSwitchWhy = ""
+local lastAutoEquip = 0      -- rate limit for EquipItem calls
+
+-- Writes the Weapon dropdown from code (auto switch). The dropdown's callback also fires,
+-- which is harmless: it sets the same slot and re-equips it.
+local function setWeaponDropdown(slot)
+    if Options.weapon_slot then Options.weapon_slot:SetValue(slot) end
+end
+
+local FIRERATE_NORMAL = 0.0005
+local FIRERATE_FAST   = 0    -- fire every Heartbeat
+
+local SLOT_INDEX = { Primary = 1, Secondary = 2, Melee = 3 }
+
+-- Skybox texture IDs below are real, published Roblox skybox assets (six cube faces each),
+-- taken as data from a skybox-preset list in the reference file; the Lighting colors around
+-- each one (Ambient/Fog/Brightness/ClockTime) are tuned here to fit that sky, not copied from
+-- anywhere. "Majestic" and the other Pink/Valentines/Pinkie entries use real pink-toned skies.
+local ENV_PRESETS = {
+	{ name="Night", ClockTime=1, Ambient=Color3.fromRGB(10,10,30), OutdoorAmbient=Color3.fromRGB(15,15,40), FogColor=Color3.fromRGB(5,5,20), FogStart=100, FogEnd=600, Brightness=0.3, Sky={ SkyboxBk="rbxassetid://187713366", SkyboxDn="rbxassetid://187712428", SkyboxFt="rbxassetid://187712836", SkyboxLf="rbxassetid://187713755", SkyboxRt="rbxassetid://187714525", SkyboxUp="rbxassetid://187712111", StarCount=0, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Evening", ClockTime=19, Ambient=Color3.fromRGB(80,40,20), OutdoorAmbient=Color3.fromRGB(100,50,20), FogColor=Color3.fromRGB(120,60,30), FogStart=80, FogEnd=500, Brightness=1.2, Sky={ SkyboxBk="rbxassetid://415688378", SkyboxDn="rbxassetid://415688193", SkyboxFt="rbxassetid://415688242", SkyboxLf="rbxassetid://415688310", SkyboxRt="rbxassetid://415688274", SkyboxUp="rbxassetid://415688354", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Afternoon", ClockTime=15, Ambient=Color3.fromRGB(130,110,80), OutdoorAmbient=Color3.fromRGB(160,140,100), FogColor=Color3.fromRGB(180,160,130), FogStart=200, FogEnd=1000, Brightness=2.5, Sky={ SkyboxBk="rbxassetid://15359410490", SkyboxDn="rbxassetid://15359411132", SkyboxFt="rbxassetid://15359412131", SkyboxLf="rbxassetid://15359411633", SkyboxRt="rbxassetid://15359417656", SkyboxUp="rbxassetid://15359412677", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Noon", ClockTime=12, Ambient=Color3.fromRGB(160,160,160), OutdoorAmbient=Color3.fromRGB(180,180,180), FogColor=Color3.fromRGB(200,210,220), FogStart=300, FogEnd=1500, Brightness=3.5, Sky={ SkyboxBk="rbxassetid://15470198023", SkyboxDn="rbxassetid://15470151245", SkyboxFt="rbxassetid://15470200128", SkyboxLf="rbxassetid://15470202648", SkyboxRt="rbxassetid://15470204862", SkyboxUp="rbxassetid://15470207755", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Morning", ClockTime=7, Ambient=Color3.fromRGB(200,150,80), OutdoorAmbient=Color3.fromRGB(220,170,90), FogColor=Color3.fromRGB(230,190,130), FogStart=100, FogEnd=700, Brightness=1.8, Sky={ SkyboxBk="rbxassetid://250381017", SkyboxDn="rbxassetid://254156892", SkyboxFt="rbxassetid://250380916", SkyboxLf="rbxassetid://250380953", SkyboxRt="rbxassetid://250380985", SkyboxUp="rbxassetid://250381047", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Blue Stars", ClockTime=2, Ambient=Color3.fromRGB(0,10,60), OutdoorAmbient=Color3.fromRGB(0,15,80), FogColor=Color3.fromRGB(0,5,40), FogStart=50, FogEnd=400, Brightness=0.15, Sky={ SkyboxBk="rbxassetid://16876541778", SkyboxDn="rbxassetid://16876543880", SkyboxFt="rbxassetid://16876546384", SkyboxLf="rbxassetid://16876548320", SkyboxRt="rbxassetid://16876550345", SkyboxUp="rbxassetid://16876552681", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Majestic", ClockTime=13, Ambient=Color3.fromRGB(255,214,230), OutdoorAmbient=Color3.fromRGB(255,224,238), FogColor=Color3.fromRGB(255,230,242), FogStart=150, FogEnd=1200, Brightness=3.0, Sky={ SkyboxBk="rbxassetid://160188495", SkyboxDn="rbxassetid://160188614", SkyboxFt="rbxassetid://160188609", SkyboxLf="rbxassetid://160188589", SkyboxRt="rbxassetid://160188597", SkyboxUp="rbxassetid://160188588", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Pink Sky", ClockTime=14, Ambient=Color3.fromRGB(255,205,220), OutdoorAmbient=Color3.fromRGB(255,215,228), FogColor=Color3.fromRGB(255,222,232), FogStart=150, FogEnd=1100, Brightness=2.8, Sky={ SkyboxBk="rbxassetid://271042516", SkyboxDn="rbxassetid://271077243", SkyboxFt="rbxassetid://271042556", SkyboxLf="rbxassetid://271042310", SkyboxRt="rbxassetid://271042467", SkyboxUp="rbxassetid://271077958", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Valentines", ClockTime=14, Ambient=Color3.fromRGB(255,180,200), OutdoorAmbient=Color3.fromRGB(255,190,208), FogColor=Color3.fromRGB(255,200,215), FogStart=150, FogEnd=1100, Brightness=2.6, Sky={ SkyboxBk="rbxassetid://11427769401", SkyboxDn="rbxassetid://11427770685", SkyboxFt="rbxassetid://11427769401", SkyboxLf="rbxassetid://11427769401", SkyboxRt="rbxassetid://11427769401", SkyboxUp="rbxassetid://11427771954", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Dark Pink", ClockTime=18, Ambient=Color3.fromRGB(120,50,80), OutdoorAmbient=Color3.fromRGB(140,60,95), FogColor=Color3.fromRGB(90,35,55), FogStart=100, FogEnd=800, Brightness=1.0, Sky={ SkyboxBk="rbxassetid://570555736", SkyboxDn="rbxassetid://570555964", SkyboxFt="rbxassetid://570555800", SkyboxLf="rbxassetid://570555840", SkyboxRt="rbxassetid://570555882", SkyboxUp="rbxassetid://570555929", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Pinkie", ClockTime=0, Ambient=Color3.fromRGB(60,20,50), OutdoorAmbient=Color3.fromRGB(70,25,60), FogColor=Color3.fromRGB(40,10,35), FogStart=60, FogEnd=450, Brightness=0.3, Sky={ SkyboxBk="rbxassetid://11555017034", SkyboxDn="rbxassetid://11555013415", SkyboxFt="rbxassetid://11555010145", SkyboxLf="rbxassetid://11555006545", SkyboxRt="rbxassetid://11555000712", SkyboxUp="rbxassetid://11554996247", StarCount=0, SunAngularSize=0, MoonAngularSize=1.5 } },
+	{ name="Space", ClockTime=0, Ambient=Color3.fromRGB(5,5,15), OutdoorAmbient=Color3.fromRGB(8,8,20), FogColor=Color3.fromRGB(2,2,10), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://166509999", SkyboxDn="rbxassetid://166510057", SkyboxFt="rbxassetid://166510116", SkyboxLf="rbxassetid://166510092", SkyboxRt="rbxassetid://166510131", SkyboxUp="rbxassetid://166510114", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Space Station", ClockTime=0, Ambient=Color3.fromRGB(5,8,20), OutdoorAmbient=Color3.fromRGB(8,12,28), FogColor=Color3.fromRGB(2,4,14), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://11844076072", SkyboxDn="rbxassetid://11844069700", SkyboxFt="rbxassetid://11844067209", SkyboxLf="rbxassetid://11844063543", SkyboxRt="rbxassetid://11844058446", SkyboxUp="rbxassetid://11844053742", StarCount=3000, SunAngularSize=11, MoonAngularSize=20 } },
+	{ name="Blue Space", ClockTime=0, Ambient=Color3.fromRGB(5,10,30), OutdoorAmbient=Color3.fromRGB(8,15,40), FogColor=Color3.fromRGB(2,5,20), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://16876541778", SkyboxDn="rbxassetid://16876543880", SkyboxFt="rbxassetid://16876546384", SkyboxLf="rbxassetid://16876548320", SkyboxRt="rbxassetid://16876550345", SkyboxUp="rbxassetid://16876552681", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Purple Space", ClockTime=0, Ambient=Color3.fromRGB(25,5,35), OutdoorAmbient=Color3.fromRGB(35,8,48), FogColor=Color3.fromRGB(15,3,22), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://15983968922", SkyboxDn="rbxassetid://15983966825", SkyboxFt="rbxassetid://5260817288", SkyboxLf="rbxassetid://15983967420", SkyboxRt="rbxassetid://15983966246", SkyboxUp="rbxassetid://15983964246", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Galaxy", ClockTime=0, Ambient=Color3.fromRGB(15,5,25), OutdoorAmbient=Color3.fromRGB(20,8,32), FogColor=Color3.fromRGB(8,3,15), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://159454299", SkyboxDn="rbxassetid://159454296", SkyboxFt="rbxassetid://159454293", SkyboxLf="rbxassetid://159454293", SkyboxRt="rbxassetid://159454293", SkyboxUp="rbxassetid://159454288", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Galaxy (Deep)", ClockTime=0, Ambient=Color3.fromRGB(10,5,30), OutdoorAmbient=Color3.fromRGB(14,8,38), FogColor=Color3.fromRGB(5,3,18), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://14164368678", SkyboxDn="rbxassetid://14164386126", SkyboxFt="rbxassetid://14164389230", SkyboxLf="rbxassetid://14164398493", SkyboxRt="rbxassetid://14164402782", SkyboxUp="rbxassetid://14164405298", StarCount=500, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Nebula", ClockTime=0, Ambient=Color3.fromRGB(25,10,35), OutdoorAmbient=Color3.fromRGB(32,14,45), FogColor=Color3.fromRGB(14,5,20), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://5260808177", SkyboxDn="rbxassetid://5260653793", SkyboxFt="rbxassetid://5260817288", SkyboxLf="rbxassetid://5260800833", SkyboxRt="rbxassetid://5260811073", SkyboxUp="rbxassetid://5260824661", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Nebula (Rose)", ClockTime=0, Ambient=Color3.fromRGB(35,10,25), OutdoorAmbient=Color3.fromRGB(45,14,32), FogColor=Color3.fromRGB(20,5,14), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://16932794531", SkyboxDn="rbxassetid://16932797813", SkyboxFt="rbxassetid://16932800523", SkyboxLf="rbxassetid://16932803722", SkyboxRt="rbxassetid://16932806825", SkyboxUp="rbxassetid://16932810138", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Snowy Mountains", ClockTime=9, Ambient=Color3.fromRGB(170,180,190), OutdoorAmbient=Color3.fromRGB(190,200,210), FogColor=Color3.fromRGB(210,220,230), FogStart=150, FogEnd=1200, Brightness=2.4, Sky={ SkyboxBk="rbxassetid://15359410490", SkyboxDn="rbxassetid://15359411132", SkyboxFt="rbxassetid://15359412131", SkyboxLf="rbxassetid://15359411633", SkyboxRt="rbxassetid://15359417656", SkyboxUp="rbxassetid://15359412677", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Aesthetic Peaks", ClockTime=8, Ambient=Color3.fromRGB(180,160,150), OutdoorAmbient=Color3.fromRGB(200,180,170), FogColor=Color3.fromRGB(215,195,185), FogStart=150, FogEnd=1100, Brightness=2.2, Sky={ SkyboxBk="rbxassetid://15470198023", SkyboxDn="rbxassetid://15470151245", SkyboxFt="rbxassetid://15470200128", SkyboxLf="rbxassetid://15470202648", SkyboxRt="rbxassetid://15470204862", SkyboxUp="rbxassetid://15470207755", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Dark Mountains", ClockTime=20, Ambient=Color3.fromRGB(40,35,50), OutdoorAmbient=Color3.fromRGB(55,48,65), FogColor=Color3.fromRGB(25,22,35), FogStart=100, FogEnd=700, Brightness=0.7, Sky={ SkyboxBk="rbxassetid://5098814730", SkyboxDn="rbxassetid://5098815227", SkyboxFt="rbxassetid://5098815653", SkyboxLf="rbxassetid://5098816155", SkyboxRt="rbxassetid://5098820352", SkyboxUp="rbxassetid://5098819127", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Purple Mountains", ClockTime=19, Ambient=Color3.fromRGB(60,30,70), OutdoorAmbient=Color3.fromRGB(75,40,85), FogColor=Color3.fromRGB(45,22,55), FogStart=100, FogEnd=700, Brightness=0.9, Sky={ SkyboxBk="rbxassetid://17901353811", SkyboxDn="rbxassetid://17901366771", SkyboxFt="rbxassetid://17901356262", SkyboxLf="rbxassetid://17901359687", SkyboxRt="rbxassetid://17901362326", SkyboxUp="rbxassetid://17901365106", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Beach", ClockTime=13, Ambient=Color3.fromRGB(150,190,210), OutdoorAmbient=Color3.fromRGB(170,210,225), FogColor=Color3.fromRGB(190,220,235), FogStart=250, FogEnd=1400, Brightness=3.2, Sky={ SkyboxBk="rbxassetid://173380597", SkyboxDn="rbxassetid://173380627", SkyboxFt="rbxassetid://173380642", SkyboxLf="rbxassetid://173380671", SkyboxRt="rbxassetid://173380774", SkyboxUp="rbxassetid://173380790", StarCount=0, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Winter", ClockTime=11, Ambient=Color3.fromRGB(190,200,215), OutdoorAmbient=Color3.fromRGB(210,220,230), FogColor=Color3.fromRGB(225,232,240), FogStart=200, FogEnd=1200, Brightness=2.6, Sky={ SkyboxBk="rbxassetid://155657655", SkyboxDn="rbxassetid://155674246", SkyboxFt="rbxassetid://155657609", SkyboxLf="rbxassetid://155657671", SkyboxRt="rbxassetid://155657619", SkyboxUp="rbxassetid://155674931", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Blizzard", ClockTime=13, Ambient=Color3.fromRGB(200,205,215), OutdoorAmbient=Color3.fromRGB(215,220,228), FogColor=Color3.fromRGB(230,232,238), FogStart=40, FogEnd=300, Brightness=1.4, Sky={ SkyboxBk="rbxassetid://16653221738", SkyboxDn="rbxassetid://16653222701", SkyboxFt="rbxassetid://16653224051", SkyboxLf="rbxassetid://16653225849", SkyboxRt="rbxassetid://16653227200", SkyboxUp="rbxassetid://16653228333", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="New York", ClockTime=18, Ambient=Color3.fromRGB(90,80,70), OutdoorAmbient=Color3.fromRGB(110,100,88), FogColor=Color3.fromRGB(70,62,55), FogStart=150, FogEnd=900, Brightness=1.5, Sky={ SkyboxBk="rbxassetid://11333973069", SkyboxDn="rbxassetid://11333969768", SkyboxFt="rbxassetid://11333964303", SkyboxLf="rbxassetid://11333971332", SkyboxRt="rbxassetid://11333982864", SkyboxUp="rbxassetid://11333967970", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Aesthetic", ClockTime=17, Ambient=Color3.fromRGB(150,120,140), OutdoorAmbient=Color3.fromRGB(170,138,158), FogColor=Color3.fromRGB(130,105,122), FogStart=150, FogEnd=900, Brightness=1.6, Sky={ SkyboxBk="rbxassetid://1417494030", SkyboxDn="rbxassetid://1417494146", SkyboxFt="rbxassetid://1417494253", SkyboxLf="rbxassetid://1417494402", SkyboxRt="rbxassetid://1417494499", SkyboxUp="rbxassetid://1417494643", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Retro", ClockTime=18, Ambient=Color3.fromRGB(160,90,120), OutdoorAmbient=Color3.fromRGB(180,105,135), FogColor=Color3.fromRGB(140,75,100), FogStart=120, FogEnd=800, Brightness=1.3, Sky={ SkyboxBk="rbxassetid://16642396302", SkyboxDn="rbxassetid://16642397027", SkyboxFt="rbxassetid://16642398372", SkyboxLf="rbxassetid://16642399309", SkyboxRt="rbxassetid://16642400745", SkyboxUp="rbxassetid://16642401907", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Cloudy", ClockTime=13, Ambient=Color3.fromRGB(170,175,185), OutdoorAmbient=Color3.fromRGB(185,190,198), FogColor=Color3.fromRGB(195,200,208), FogStart=200, FogEnd=1200, Brightness=2.0, Sky={ SkyboxBk="rbxassetid://4495864450", SkyboxDn="rbxassetid://4495864887", SkyboxFt="rbxassetid://4495865458", SkyboxLf="rbxassetid://4495866035", SkyboxRt="rbxassetid://4495866584", SkyboxUp="rbxassetid://4495867486", StarCount=3000 } },
+	{ name="Storm", ClockTime=16, Ambient=Color3.fromRGB(70,75,85), OutdoorAmbient=Color3.fromRGB(85,90,100), FogColor=Color3.fromRGB(55,60,68), FogStart=60, FogEnd=400, Brightness=0.8, Sky={ SkyboxBk="rbxassetid://1618912481", SkyboxDn="rbxassetid://1618913943", SkyboxFt="rbxassetid://1618913244", SkyboxLf="rbxassetid://1618912849", SkyboxRt="rbxassetid://1618911568", SkyboxUp="rbxassetid://1618913654", SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Red Night", ClockTime=22, Ambient=Color3.fromRGB(60,10,10), OutdoorAmbient=Color3.fromRGB(80,15,15), FogColor=Color3.fromRGB(40,5,5), FogStart=80, FogEnd=500, Brightness=0.4, Sky={ SkyboxBk="rbxassetid://401664839", SkyboxDn="rbxassetid://401664862", SkyboxFt="rbxassetid://401664960", SkyboxLf="rbxassetid://401664881", SkyboxRt="rbxassetid://401664901", SkyboxUp="rbxassetid://401664936", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Hell", ClockTime=20, Ambient=Color3.fromRGB(90,15,5), OutdoorAmbient=Color3.fromRGB(120,20,8), FogColor=Color3.fromRGB(60,8,2), FogStart=60, FogEnd=450, Brightness=0.9, Sky={ SkyboxBk="rbxassetid://11730840088", SkyboxDn="rbxassetid://11730842997", SkyboxFt="rbxassetid://11730849615", SkyboxLf="rbxassetid://11730852920", SkyboxRt="rbxassetid://11730855491", SkyboxUp="rbxassetid://11730857150", StarCount=3000, SunAngularSize=0, MoonAngularSize=11 } },
+	{ name="Netherworld", ClockTime=21, Ambient=Color3.fromRGB(70,20,30), OutdoorAmbient=Color3.fromRGB(90,28,40), FogColor=Color3.fromRGB(45,12,20), FogStart=70, FogEnd=450, Brightness=0.6, Sky={ SkyboxBk="rbxassetid://14365019002", SkyboxDn="rbxassetid://14365023350", SkyboxFt="rbxassetid://14365018399", SkyboxLf="rbxassetid://14365018705", SkyboxRt="rbxassetid://14365018143", SkyboxUp="rbxassetid://14365019327", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Alien", ClockTime=10, Ambient=Color3.fromRGB(60,90,50), OutdoorAmbient=Color3.fromRGB(75,110,62), FogColor=Color3.fromRGB(45,70,38), FogStart=120, FogEnd=800, Brightness=1.4, Sky={ SkyboxBk="rbxassetid://159248188", SkyboxDn="rbxassetid://159248183", SkyboxFt="rbxassetid://159248187", SkyboxLf="rbxassetid://159248173", SkyboxRt="rbxassetid://159248192", SkyboxUp="rbxassetid://159248176", StarCount=0, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Over Planet", ClockTime=6, Ambient=Color3.fromRGB(120,90,130), OutdoorAmbient=Color3.fromRGB(140,105,150), FogColor=Color3.fromRGB(100,75,112), FogStart=150, FogEnd=900, Brightness=1.3, Sky={ SkyboxBk="rbxassetid://165052268", SkyboxDn="rbxassetid://165052286", SkyboxFt="rbxassetid://165052328", SkyboxLf="rbxassetid://165052365", SkyboxRt="rbxassetid://165052306", SkyboxUp="rbxassetid://165052345", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Flaming Sunset", ClockTime=18, Ambient=Color3.fromRGB(120,50,20), OutdoorAmbient=Color3.fromRGB(150,65,25), FogColor=Color3.fromRGB(100,40,15), FogStart=100, FogEnd=650, Brightness=1.4, Sky={ SkyboxBk="rbxassetid://415688378", SkyboxDn="rbxassetid://415688193", SkyboxFt="rbxassetid://415688242", SkyboxLf="rbxassetid://415688310", SkyboxRt="rbxassetid://415688274", SkyboxUp="rbxassetid://415688354", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Dawn", ClockTime=6, Ambient=Color3.fromRGB(190,160,140), OutdoorAmbient=Color3.fromRGB(210,178,155), FogColor=Color3.fromRGB(220,190,165), FogStart=130, FogEnd=850, Brightness=1.6, Sky={ SkyboxBk="rbxassetid://250381017", SkyboxDn="rbxassetid://254156892", SkyboxFt="rbxassetid://250380916", SkyboxLf="rbxassetid://250380953", SkyboxRt="rbxassetid://250380985", SkyboxUp="rbxassetid://250381047", StarCount=3000, SunAngularSize=21, MoonAngularSize=11 } },
+	{ name="Midnight", ClockTime=0, Ambient=Color3.fromRGB(5,5,25), OutdoorAmbient=Color3.fromRGB(8,8,32), FogColor=Color3.fromRGB(3,3,16), FogStart=50, FogEnd=400, Brightness=0.1, Sky={ SkyboxBk="rbxassetid://154185004", SkyboxDn="rbxassetid://154184960", SkyboxFt="rbxassetid://154185021", SkyboxLf="rbxassetid://154184943", SkyboxRt="rbxassetid://154184972", SkyboxUp="rbxassetid://154185031", StarCount=3000, SunAngularSize=21, MoonAngularSize=0 } },
+	{ name="Moon", ClockTime=1, Ambient=Color3.fromRGB(20,20,35), OutdoorAmbient=Color3.fromRGB(28,28,45), FogColor=Color3.fromRGB(12,12,22), FogStart=60, FogEnd=450, Brightness=0.2, Sky={ SkyboxBk="rbxassetid://17489386489", SkyboxDn="rbxassetid://17489387417", SkyboxFt="rbxassetid://17489388310", SkyboxLf="rbxassetid://17489389632", SkyboxRt="rbxassetid://17489391101", SkyboxUp="rbxassetid://17489393055", StarCount=3000, SunAngularSize=21 } },
+	{ name="Lunar Night", ClockTime=2, Ambient=Color3.fromRGB(15,15,35), OutdoorAmbient=Color3.fromRGB(22,22,45), FogColor=Color3.fromRGB(8,8,20), FogStart=60, FogEnd=450, Brightness=0.2, Sky={ SkyboxBk="rbxassetid://187713366", SkyboxDn="rbxassetid://187712428", SkyboxFt="rbxassetid://187712836", SkyboxLf="rbxassetid://187713755", SkyboxRt="rbxassetid://187714525", SkyboxUp="rbxassetid://187712111", StarCount=0, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Antarctica", ClockTime=10, Ambient=Color3.fromRGB(200,210,220), OutdoorAmbient=Color3.fromRGB(215,222,230), FogColor=Color3.fromRGB(225,230,238), FogStart=200, FogEnd=1300, Brightness=2.3, Sky={ SkyboxBk="rbxassetid://2118763079", SkyboxDn="rbxassetid://2118766919", SkyboxFt="rbxassetid://2118765204", SkyboxLf="rbxassetid://2118764070", SkyboxRt="rbxassetid://2118761853", SkyboxUp="rbxassetid://2118766003", StarCount=3000, SunAngularSize=21 } },
+	{ name="Magenta Orange", ClockTime=17, Ambient=Color3.fromRGB(150,70,90), OutdoorAmbient=Color3.fromRGB(170,85,105), FogColor=Color3.fromRGB(130,60,78), FogStart=120, FogEnd=800, Brightness=1.5, Sky={ SkyboxBk="rbxassetid://566616113", SkyboxDn="rbxassetid://566616232", SkyboxFt="rbxassetid://566616141", SkyboxLf="rbxassetid://566616044", SkyboxRt="rbxassetid://566616082", SkyboxUp="rbxassetid://566616187", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Orange Sky", ClockTime=16, Ambient=Color3.fromRGB(180,110,50), OutdoorAmbient=Color3.fromRGB(200,125,60), FogColor=Color3.fromRGB(160,95,42), FogStart=130, FogEnd=850, Brightness=1.7, Sky={ SkyboxBk="rbxassetid://150939022", SkyboxDn="rbxassetid://150939038", SkyboxFt="rbxassetid://150939047", SkyboxLf="rbxassetid://150939056", SkyboxRt="rbxassetid://150939063", SkyboxUp="rbxassetid://150939082", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+	{ name="Pastel", ClockTime=12, Ambient=Color3.fromRGB(200,190,215), OutdoorAmbient=Color3.fromRGB(215,205,225), FogColor=Color3.fromRGB(225,218,232), FogStart=180, FogEnd=1100, Brightness=2.4, Sky={ SkyboxBk="rbxassetid://2128458653", SkyboxDn="rbxassetid://2128462480", SkyboxFt="rbxassetid://2128458653", SkyboxLf="rbxassetid://2128462027", SkyboxRt="rbxassetid://2128462027", SkyboxUp="rbxassetid://2128462236", StarCount=3000, SunAngularSize=0, MoonAngularSize=0 } },
+}
+local ENV_TWEEN = TweenInfo.new(1.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+-- One persistent Sky instance, reused and overwritten per preset instead of creating a new one
+-- each time (Roblox only ever renders one Sky under Lighting anyway).
+local lighting = cloneref(game:GetService("Lighting"))
+
+local function ensureSky()
+    local sky = lighting:FindFirstChildOfClass("Sky")
+    if not sky then
+        sky = Instance.new("Sky")
+        sky.Name = "ElixUSky"
+        sky.Parent = lighting
+    end
+    return sky
+end
+
+local function applyPreset(p)
+    lighting.ClockTime = p.ClockTime
+    tweenS:Create(lighting, ENV_TWEEN, {
+        Ambient        = p.Ambient,
+        OutdoorAmbient = p.OutdoorAmbient,
+        FogColor       = p.FogColor,
+        FogStart       = p.FogStart,
+        FogEnd         = p.FogEnd,
+        Brightness     = p.Brightness,
+    }):Play()
+
+    if p.Sky then
+        local sky = ensureSky()
+        sky.SkyboxBk = p.Sky.SkyboxBk
+        sky.SkyboxDn = p.Sky.SkyboxDn
+        sky.SkyboxFt = p.Sky.SkyboxFt
+        sky.SkyboxLf = p.Sky.SkyboxLf
+        sky.SkyboxRt = p.Sky.SkyboxRt
+        sky.SkyboxUp = p.Sky.SkyboxUp
+        if p.Sky.StarCount       then sky.StarCount       = p.Sky.StarCount end
+        if p.Sky.SunAngularSize  then sky.SunAngularSize  = p.Sky.SunAngularSize end
+        if p.Sky.MoonAngularSize then sky.MoonAngularSize = p.Sky.MoonAngularSize end
+    end
+end
+
+-- Returns needsReload, ammo, reloading. ammo is nil when the item has no ammo (melee) or the field isn't there.
+local function readReloadState(item)
+	local ok, ammo, reloading = pcall(function()
+		local data = rawget(item, "Data")
+		local a = type(data) == "table" and rawget(data, "Ammo") or nil
+		if a == nil then a = item:Get("Ammo") end
+		local rc = rawget(item, "_reload_cooldown")
+		return a, type(rc) == "number" and tick() < rc
+	end)
+	if not ok then return false, nil, false end
+	local empty = type(ammo) == "number" and ammo <= 0
+	return (empty or reloading) == true, ammo, reloading == true
+end
+
+-- Primary empty/reloading -> equip Secondary. Does NOT switch back.
+runS.Heartbeat:Connect(function()
+	if not getgenv().Config.AutoSwitch then return end
+	if getgenv().Config.WeaponSlot ~= "Primary" then return end
+	local now = tick()
+	if now - lastWeaponChange < 0.5 then return end
+	if now - lastAutoEquip < 0.4 then return end
+	local lf = FighterController and FighterController.LocalFighter
+	local item = lf and lf.EquippedItem
+	if not item then return end
+	local need, ammo, reloading = readReloadState(item)
+	if not need then return end
+
+	lastAutoEquip = now
+	getgenv().Config.WeaponSlot = "Secondary"
+	setWeaponDropdown("Secondary")
+	pcall(function() lf:EquipItem(2) end)
+	lastAutoSwitchAt = now
+	lastAutoSwitchWhy = reloading and "primary reloading" or ("primary ammo " .. tostring(ammo))
+end)
+
+-- Real, published Roblox Material enum values, taken as data from the reference file (same
+-- Ghost/Flat/Foil/Custom/Reflective names it uses), not any of its code.
+local CHAMS_MATERIALS = {
+	Ghost      = Enum.Material.ForceField,
+	Flat       = Enum.Material.Neon,
+	Foil       = Enum.Material.Foil,
+	Custom     = Enum.Material.SmoothPlastic,
+	Reflective = Enum.Material.Glass,
+}
+local CHAMS_MATERIAL_NAMES = { "Ghost", "Flat", "Foil", "Custom", "Reflective" }
+
+-- ═══════════════════════════════════════════════════════
+--  UI — Rage tab
+-- ═══════════════════════════════════════════════════════
+local RageLeft  = Tabs.Rage:AddLeftGroupbox("Ragebot")
+local RageRight = Tabs.Rage:AddRightGroupbox("Ragebot Options")
+
+RageLeft:AddToggle("ragebot_enabled", {
+    Text = "Ragebot",
+    Default = getgenv().Config.Enabled,
+    Callback = function(bool) getgenv().Config.Enabled = bool end,
+})
+RageLeft:AddDropdown("weapon_slot", {
+    Text = "Weapon",
+    Values = { "Primary", "Secondary", "Melee" },
+    Default = getgenv().Config.WeaponSlot,
+    Callback = function(slot)
+        getgenv().Config.WeaponSlot = slot
+        lastWeaponChange = tick()
+        local lf = FighterController and FighterController.LocalFighter
+        if lf and SLOT_INDEX[slot] then
+            pcall(function() lf:EquipItem(SLOT_INDEX[slot]) end)
+        end
+    end,
+})
+RageLeft:AddToggle("fast_fire", {
+    Text = "Fast",
+    Default = false,
+    Callback = function(bool)
+        getgenv().Config.FireRate = bool and FIRERATE_FAST or FIRERATE_NORMAL
+    end,
+})
+RageLeft:AddToggle("hardcore_fire", {
+    Text = "Hardcore",
+    Default = getgenv().Config.Hardcore,
+    Callback = function(bool) getgenv().Config.Hardcore = bool end,
+})
+RageLeft:AddSlider("hardcore_shots", {
+    Text = "Shots / frame",
+    Min = 1, Max = 30, Default = getgenv().Config.HardcoreShots, Rounding = 0,
+    Callback = function(v) getgenv().Config.HardcoreShots = v end,
+})
+RageLeft:AddToggle("auto_switch", {
+    Text = "Auto Switch",
+    Default = false,
+    Callback = function(bool) getgenv().Config.AutoSwitch = bool end,
+})
+RageLeft:AddToggle("always_backstab", {
+    Text = "Always Backstab",
+    Default = getgenv().Config.AlwaysBackstab,
+    Callback = function(bool) getgenv().Config.AlwaysBackstab = bool end,
+})
+
+RageRight:AddToggle("ai_ragebot", {
+    Text = "AI Ragebot [ Beta ]",
+    Default = getgenv().Config.AIRagebot.Enabled,
+    Callback = function(bool) getgenv().Config.AIRagebot.Enabled = bool end,
+})
+RageRight:AddSlider("ai_finish_hp", {
+    Text = "Finish Health %", Min = 5, Max = 60, Default = getgenv().Config.AIRagebot.FinishHealthPercent, Rounding = 0,
+    Callback = function(v) getgenv().Config.AIRagebot.FinishHealthPercent = v end,
+})
+RageRight:AddSlider("ai_finish_burst", {
+    Text = "Finish Burst x", Min = 1, Max = 10, Default = getgenv().Config.AIRagebot.FinishBurstMultiplier, Rounding = 0,
+    Callback = function(v) getgenv().Config.AIRagebot.FinishBurstMultiplier = v end,
+})
+RageRight:AddSlider("ai_defensive_holdoff", {
+    Text = "Defensive Hold-Off", Min = 0.1, Max = 2, Default = getgenv().Config.AIRagebot.DefensiveHoldOff, Rounding = 1, Suffix = "s",
+    Callback = function(v) getgenv().Config.AIRagebot.DefensiveHoldOff = v end,
+})
+
+-- ═══════════════════════════════════════════════════════
+--  UI — Melee tab
+-- ═══════════════════════════════════════════════════════
+local MeleeLeft = Tabs.Melee:AddLeftGroupbox("Melee Extender")
+
+MeleeLeft:AddToggle("melee_reach", {
+    Text = "Melee Extender",
+    Default = getgenv().Config.MeleeReach.Enabled,
+    Callback = function(bool) getgenv().Config.MeleeReach.Enabled = bool end,
+})
+MeleeLeft:AddSlider("melee_reach_distance", {
+    Text = "Distant", Min = 20, Max = 590, Default = getgenv().Config.MeleeReach.Distance, Rounding = 0,
+    Callback = function(v) getgenv().Config.MeleeReach.Distance = v end,
+})
+MeleeLeft:AddDropdown("melee_trigger", {
+    Text = "Trigger (alone)",
+    Values = { "On Click", "Auto" },
+    Default = getgenv().Config.MeleeReach.Trigger,
+    Callback = function(v) getgenv().Config.MeleeReach.Trigger = v end,
+})
+MeleeLeft:AddButton({
+    Text = "Add Equipped To Melee List",
+    Func = function()
+        local lf   = FighterController and FighterController.LocalFighter
+        local item = lf and lf.EquippedItem
+        local ok, name = pcall(function() return item and item.ViewModel and item.ViewModel.Name end)
+        local names = getgenv().Config.MeleeReach.Names
+        if ok and type(name) == "string" then
+            if not table.find(names, name) then table.insert(names, name) end
+            print("[ElixU] melee list: " .. table.concat(names, ", "))
+        else
+            print("[ElixU] no equipped item with a ViewModel.Name")
+        end
+    end,
+})
+
+-- ═══════════════════════════════════════════════════════
+--  UI — Safety tab
+-- ═══════════════════════════════════════════════════════
+local SafetyLeft = Tabs.Safety:AddLeftGroupbox("Self Preservation")
+
+SafetyLeft:AddToggle("safety_enabled", {
+    Text = "Self Preservation",
+    Default = getgenv().Config.Safety.Enabled,
+    Callback = function(bool) getgenv().Config.Safety.Enabled = bool end,
+})
+SafetyLeft:AddToggle("safety_retreat_on_hit", {
+    Text = "Retreat On Hit", Default = getgenv().Config.Safety.RetreatOnHit,
+    Callback = function(b) getgenv().Config.Safety.RetreatOnHit = b end,
+})
+SafetyLeft:AddSlider("safety_holdoff_time", {
+    Text = "Hold-Off Time", Min = 0.1, Max = 3, Default = getgenv().Config.Safety.HoldOffTime, Rounding = 1, Suffix = "s",
+    Callback = function(v) getgenv().Config.Safety.HoldOffTime = v end,
+})
+SafetyLeft:AddSlider("safety_min_health", {
+    Text = "Min Health % To Engage", Min = 0, Max = 100, Default = getgenv().Config.Safety.MinHealthPercent, Rounding = 0,
+    Callback = function(v) getgenv().Config.Safety.MinHealthPercent = v end,
+})
+SafetyLeft:AddToggle("safety_hold_fire", {
+    Text = "Hold Fire Too", Default = getgenv().Config.Safety.HoldFire,
+    Callback = function(b) getgenv().Config.Safety.HoldFire = b end,
+})
+
+-- ═══════════════════════════════════════════════════════
+--  UI — Visuals tab: ESP (Preview), Weapon Visuals, FOV Circle
+-- ═══════════════════════════════════════════════════════
+local EspLeft   = Tabs.Visuals:AddLeftGroupbox("ESP")
+local WvRight   = Tabs.Visuals:AddRightGroupbox("Weapon Visuals")
+
+local function espToggle(id, text, previewKey, default)
+    EspLeft:AddToggle(id, {
+        Text = text,
+        Default = default or false,
+        Callback = function(S) Preview:Set(previewKey, S) end,
+    })
+end
+
+espToggle("ESPEnabled",      "Enabled",          "Enabled", true)
+espToggle("ESPBox",          "Box",              "Box", true)
+espToggle("ESPFill",         "Box Fill",         "Fill")
+espToggle("ESPGlow",         "Box Glow",         "Glow")
+espToggle("ESPHealth",       "Healthbar",        "Healthbar", true)
+espToggle("ESPHealthText",   "Healthbar Text",   "HealthbarText", true)
+espToggle("ESPNames",        "Names",            "Name", true)
+espToggle("ESPDistance",     "Distance",         "Distance", true)
+espToggle("ESPWeapon",       "Weapon",           "Weapon", true)
+espToggle("ESPFlags",        "Flags",            "Flags")
+EspLeft:AddSlider("BoxRotation", {
+    Text = "Box Rotation", Min = -180, Max = 180, Default = 90, Suffix = "°", Rounding = 0,
+    Callback = function(V) Preview:Set("BoxRotation", V) end,
+})
+
+-- Weapon Visuals: Hide + Chams (Hand and Gun). Gradient/rainbow/pulse are plain toggles and sliders.
+WvRight:AddToggle("wv_hide", {
+    Text = "Hide",
+    Default = getgenv().Config.WeaponVisuals.Hide,
+    Callback = function(b) getgenv().Config.WeaponVisuals.Hide = b end,
+})
+
+local function wvChamsUI(cham, label, flagPrefix)
+	WvRight:AddToggle(flagPrefix .. "_enabled", {
+		Text = label .. " Chams", Default = cham.Enabled,
+		Callback = function(b) cham.Enabled = b end,
+	})
+	WvRight:AddDropdown(flagPrefix .. "_material", {
+		Text = label .. " Material", Values = CHAMS_MATERIAL_NAMES, Default = cham.Material,
+		Callback = function(v) cham.Material = v end,
+	})
+	WvRight:AddLabel(label .. " Color")
+	WvRight:AddColorPicker(flagPrefix .. "_color", {
+		Default = cham.Color,
+		Callback = function(c) cham.Color = c end,
+	})
+	WvRight:AddSlider(flagPrefix .. "_trans", {
+		Text = label .. " Transparency", Min = 0, Max = 1, Default = cham.Transparency, Rounding = 2,
+		Callback = function(v) cham.Transparency = v end,
+	})
+	WvRight:AddToggle(flagPrefix .. "_striptex", {
+		Text = label .. " Strip Textures", Default = cham.StripTextures,
+		Callback = function(b) cham.StripTextures = b end,
+	})
+	WvRight:AddToggle(flagPrefix .. "_gradient", {
+		Text = label .. " Gradient", Default = cham.Gradient,
+		Callback = function(b) cham.Gradient = b end,
+	})
+	WvRight:AddLabel(label .. " Gradient Color 2")
+	WvRight:AddColorPicker(flagPrefix .. "_color2", {
+		Default = cham.Color2,
+		Callback = function(c) cham.Color2 = c end,
+	})
+	WvRight:AddToggle(flagPrefix .. "_gradientanim", {
+		Text = label .. " Gradient Animation", Default = cham.GradientAnimate,
+		Callback = function(b) cham.GradientAnimate = b end,
+	})
+	WvRight:AddSlider(flagPrefix .. "_gradientspeed", {
+		Text = label .. " Gradient Speed", Min = 0.1, Max = 5, Default = cham.GradientSpeed, Rounding = 1,
+		Callback = function(v) cham.GradientSpeed = v end,
+	})
+	WvRight:AddToggle(flagPrefix .. "_rainbow", {
+		Text = label .. " Rainbow", Default = cham.Rainbow,
+		Callback = function(b) cham.Rainbow = b end,
+	})
+	WvRight:AddSlider(flagPrefix .. "_rainbowspeed", {
+		Text = label .. " Rainbow Speed", Min = 0.1, Max = 5, Default = cham.RainbowSpeed, Rounding = 1,
+		Callback = function(v) cham.RainbowSpeed = v end,
+	})
+	WvRight:AddToggle(flagPrefix .. "_pulse", {
+		Text = label .. " Pulse", Default = cham.Pulse,
+		Callback = function(b) cham.Pulse = b end,
+	})
+	WvRight:AddSlider(flagPrefix .. "_pulsespeed", {
+		Text = label .. " Pulse Speed", Min = 0.5, Max = 10, Default = cham.PulseSpeed, Rounding = 1,
+		Callback = function(v) cham.PulseSpeed = v end,
+	})
+end
+wvChamsUI(getgenv().Config.WeaponVisuals.Chams.Hand, "Hand", "wv_chams_hand")
+wvChamsUI(getgenv().Config.WeaponVisuals.Chams.Gun, "Gun", "wv_chams_gun")
+WvRight:AddButton({
+	Text = "Log Weapon Model Parts",
+	Func = function() getgenv().__wvLogWeaponParts() end,
+})
+
+-- ═══════════════════════════════════════════════════════
+--  FOV CIRCLE (visual only, drawn with GUI objects)
+--  Size is the radius in pixels. All animations are optional and stack.
+-- ═══════════════════════════════════════════════════════
+local FOV = {
+	Enabled = false, FollowMouse = false, FadeIn = true, Radius = 150, Wave = "Sine",
+
+	Outline = true, OutlineColor = Color3.fromRGB(255, 255, 255), OutlineSize = 2, OutlineTransparency = 0,
+	OutlineGradient = false, OutlineColor2 = Color3.fromRGB(255, 80, 180),
+
+	Fill = false, FillColor = Color3.fromRGB(120, 140, 255), FillTransparency = 0.7, FillSize = 100,
+	FillGradient = false, FillColor2 = Color3.fromRGB(255, 80, 180),
+
+	OutlineSpin = false, OutlineSpinSpeed = 90,
+	FillSpin = false, FillSpinSpeed = 90,
+	RainbowOutline = false, RainbowFill = false, RainbowSpeed = 1,
+	PulseSize = false, PulseSizeAmount = 15, PulseSizeSpeed = 2,
+	PulseOutline = false, PulseOutlineAmount = 2, PulseOutlineSpeed = 2,
+	BreatheOutline = false, BreatheOutlineSpeed = 1.5,
+	PulseFill = false, PulseFillAmount = 0.3, PulseFillSpeed = 2,
+	PulseFillSize = false, PulseFillSizeAmount = 20, PulseFillSizeSpeed = 2,
+	Orbit = false, OrbitRadius = 10, OrbitSpeed = 2,
+	Ripple = false, RippleSpeed = 1, RippleGrowth = 60,
+	Wobble = false, WobbleAmount = 6, WobbleSpeed = 3,
+
+	-- extra animations
+	PopIn = false,
+	Heartbeat = false, HeartbeatAmount = 12, HeartbeatSpeed = 1.2,
+	Blink = false, BlinkMin = 0.25, BlinkSpeed = 3,
+	OutlineCycle = false, FillCycle = false, CycleSpeed = 1.5,
+	ArcSpin = false, ArcSpinSpeed = 180, ArcLength = 0.35,
+
+	-- glow
+	Glow = false, GlowUseOutline = true, GlowColor = Color3.fromRGB(255, 80, 180),
+	GlowSize = 14, GlowTransparency = 0.7, GlowPulse = false, GlowPulseSpeed = 2,
+
+	-- orbit dots
+	Dots = false, DotCount = 12, DotSize = 6, DotSpeed = 1.5, DotOffset = 14, DotReverse = false, DotWave = false,
+}
+
+local fovCircle = Instance.new("Frame")
+fovCircle.Name = "FovCircle"
+fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+fovCircle.BackgroundTransparency = 1
+fovCircle.BorderSizePixel = 0
+fovCircle.Visible = false
+fovCircle.Parent = gui
+Instance.new("UICorner", fovCircle).CornerRadius = UDim.new(1, 0)
+
+local fovStroke = Instance.new("UIStroke")
+fovStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+fovStroke.Color = Color3.new(1, 1, 1)
+fovStroke.Parent = fovCircle
+local fovStrokeGrad = Instance.new("UIGradient")
+fovStrokeGrad.Enabled = false
+fovStrokeGrad.Parent = fovStroke
+
+local fovFill = Instance.new("Frame")
+fovFill.Name = "Fill"
+fovFill.AnchorPoint = Vector2.new(0.5, 0.5)
+fovFill.Position = UDim2.fromScale(0.5, 0.5)
+fovFill.BackgroundColor3 = Color3.new(1, 1, 1)
+fovFill.BorderSizePixel = 0
+fovFill.Parent = fovCircle
+Instance.new("UICorner", fovFill).CornerRadius = UDim.new(1, 0)
+local fovFillGrad = Instance.new("UIGradient")
+fovFillGrad.Enabled = false
+fovFillGrad.Parent = fovFill
+
+local fovGlow = Instance.new("Frame")
+fovGlow.Name = "Glow"
+fovGlow.AnchorPoint = Vector2.new(0.5, 0.5)
+fovGlow.BackgroundTransparency = 1
+fovGlow.BorderSizePixel = 0
+fovGlow.Visible = false
+fovGlow.ZIndex = 0
+fovGlow.Parent = gui
+Instance.new("UICorner", fovGlow).CornerRadius = UDim.new(1, 0)
+local fovGlowStroke = Instance.new("UIStroke")
+fovGlowStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+fovGlowStroke.Parent = fovGlow
+
+local FOV_DOT_MAX = 32
+local fovDots = {}
+for i = 1, FOV_DOT_MAX do
+	local d = Instance.new("Frame")
+	d.Name = "FovDot" .. i
+	d.AnchorPoint = Vector2.new(0.5, 0.5)
+	d.BorderSizePixel = 0
+	d.Visible = false
+	d.Parent = gui
+	Instance.new("UICorner", d).CornerRadius = UDim.new(1, 0)
+	fovDots[i] = d
+end
+
+local fovRipple = Instance.new("Frame")
+fovRipple.Name = "Ripple"
+fovRipple.AnchorPoint = Vector2.new(0.5, 0.5)
+fovRipple.BackgroundTransparency = 1
+fovRipple.BorderSizePixel = 0
+fovRipple.Visible = false
+fovRipple.Parent = gui
+Instance.new("UICorner", fovRipple).CornerRadius = UDim.new(1, 0)
+local fovRippleStroke = Instance.new("UIStroke")
+fovRippleStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+fovRippleStroke.Thickness = 2
+fovRippleStroke.Parent = fovRipple
+
+-- wave(t) returns -1..1
+local function fovWave(t)
+	local kind = FOV.Wave
+	if kind == "Triangle" then
+		return (2 / math.pi) * math.asin(math.sin(t))
+	elseif kind == "Saw" then
+		return ((t / (2 * math.pi)) % 1) * 2 - 1
+	elseif kind == "Square" then
+		return math.sin(t) >= 0 and 1 or -1
+	elseif kind == "Bounce" then
+		return math.abs(math.sin(t)) * 2 - 1
+	elseif kind == "Noise" then
+		return math.clamp(math.noise(t * 0.6, 17.3) * 2, -1, 1)
+	end
+	return math.sin(t)
+end
+
+-- double-beat curve, p is the cycle position, returns about 0..1
+local function fovHeartbeat(p)
+	p = p % 1
+	local a = math.sin(math.clamp(p / 0.18, 0, 1) * math.pi)
+	local b = math.sin(math.clamp((p - 0.28) / 0.22, 0, 1) * math.pi) * 0.6
+	return a + b
+end
+
+local arcSeqLen, arcSeq = nil, nil
+local function getArcSeq(len)
+	len = math.clamp(len, 0.05, 0.95)
+	if arcSeqLen ~= len then
+		arcSeqLen = len
+		arcSeq = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(len, 1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+	end
+	return arcSeq
+end
+local noTransSeq = NumberSequence.new(0)
+
+local function loopSeq(c1, c2)
+	return ColorSequence.new({
+		ColorSequenceKeypoint.new(0, c1),
+		ColorSequenceKeypoint.new(0.5, c2),
+		ColorSequenceKeypoint.new(1, c1),
+	})
+end
+
+local fovClock, fovAlpha = 0, 0
+local fovOutlineRot, fovFillRot, fovArcRot = 0, 0, 0
+local fovHiddenDone = false
+
+runS.RenderStepped:Connect(function(dt)
+	fovClock += dt
+	local goal = FOV.Enabled and 1 or 0
+	if FOV.FadeIn then
+		fovAlpha += (goal - fovAlpha) * math.min(dt * 10, 1)
+		if math.abs(goal - fovAlpha) < 0.01 then fovAlpha = goal end
+	else
+		fovAlpha = goal
+	end
+	if fovAlpha <= 0 then
+		if not fovHiddenDone then
+			fovHiddenDone = true
+			fovCircle.Visible = false
+			fovRipple.Visible = false
+			fovGlow.Visible = false
+			for i = 1, FOV_DOT_MAX do fovDots[i].Visible = false end
+		end
+		return
+	end
+	fovHiddenDone = false
+	fovCircle.Visible = true
+
+	local alphaEff = fovAlpha
+	if FOV.Blink then
+		alphaEff *= FOV.BlinkMin + (1 - FOV.BlinkMin) * (0.5 + 0.5 * fovWave(fovClock * FOV.BlinkSpeed))
+	end
+	local function fade(t) return 1 - (1 - math.clamp(t, 0, 1)) * alphaEff end
+
+	-- size
+	local radius = FOV.Radius
+	if FOV.PopIn then radius *= 0.4 + 0.6 * fovAlpha end
+	if FOV.PulseSize then radius += fovWave(fovClock * FOV.PulseSizeSpeed) * FOV.PulseSizeAmount end
+	if FOV.Heartbeat then radius += fovHeartbeat(fovClock * FOV.HeartbeatSpeed) * FOV.HeartbeatAmount end
+	radius = math.max(radius, 1)
+	local diameter = radius * 2
+	fovCircle.Size = UDim2.fromOffset(diameter, diameter)
+
+	-- position
+	local vp = ws.CurrentCamera.ViewportSize
+	local pos = FOV.FollowMouse and uis:GetMouseLocation() or Vector2.new(vp.X / 2, vp.Y / 2)
+	if FOV.Orbit then
+		local a = fovClock * FOV.OrbitSpeed
+		pos += Vector2.new(math.cos(a), math.sin(a)) * FOV.OrbitRadius
+	end
+	if FOV.Wobble then
+		local a = fovClock * FOV.WobbleSpeed
+		pos += Vector2.new(math.sin(a), math.sin(a * 1.7)) * FOV.WobbleAmount
+	end
+	fovCircle.Position = UDim2.fromOffset(pos.X, pos.Y)
+
+	-- colors
+	local hue = (fovClock * FOV.RainbowSpeed * 0.2) % 1
+	local outC1, outC2 = FOV.OutlineColor, FOV.OutlineColor2
+	if FOV.RainbowOutline then
+		outC1 = Color3.fromHSV(hue, 1, 1)
+		outC2 = Color3.fromHSV((hue + 0.33) % 1, 1, 1)
+	end
+	local fillC1, fillC2 = FOV.FillColor, FOV.FillColor2
+	if FOV.RainbowFill then
+		fillC1 = Color3.fromHSV(hue, 1, 1)
+		fillC2 = Color3.fromHSV((hue + 0.33) % 1, 1, 1)
+	end
+	local cycleK = 0.5 + 0.5 * fovWave(fovClock * FOV.CycleSpeed)
+	if FOV.OutlineCycle then outC1, outC2 = outC1:Lerp(outC2, cycleK), outC2:Lerp(outC1, cycleK) end
+	if FOV.FillCycle then fillC1, fillC2 = fillC1:Lerp(fillC2, cycleK), fillC2:Lerp(fillC1, cycleK) end
+
+	-- outline
+	local outThick = 0
+	fovStroke.Enabled = FOV.Outline
+	if FOV.Outline then
+		local thick = FOV.OutlineSize
+		if FOV.PulseOutline then thick += fovWave(fovClock * FOV.PulseOutlineSpeed) * FOV.PulseOutlineAmount end
+		outThick = math.max(thick, 0.5)
+		fovStroke.Thickness = outThick
+		local trans = FOV.OutlineTransparency
+		if FOV.BreatheOutline then
+			trans = 1 - (1 - trans) * (0.5 + 0.5 * fovWave(fovClock * FOV.BreatheOutlineSpeed))
+		end
+		fovStroke.Transparency = fade(trans)
+		local gradOn = FOV.OutlineGradient or FOV.ArcSpin
+		fovStrokeGrad.Enabled = gradOn
+		if gradOn then
+			fovStroke.Color = Color3.new(1, 1, 1)
+			fovStrokeGrad.Color = FOV.OutlineGradient and loopSeq(outC1, outC2) or ColorSequence.new(outC1)
+			if FOV.ArcSpin then
+				fovArcRot = (fovArcRot + dt * FOV.ArcSpinSpeed) % 360
+				fovStrokeGrad.Transparency = getArcSeq(FOV.ArcLength)
+				fovStrokeGrad.Rotation = fovArcRot
+			else
+				fovStrokeGrad.Transparency = noTransSeq
+				if FOV.OutlineSpin then fovOutlineRot = (fovOutlineRot + dt * FOV.OutlineSpinSpeed) % 360 end
+				fovStrokeGrad.Rotation = fovOutlineRot
+			end
+		else
+			fovStroke.Color = outC1
+		end
+	end
+
+	-- glow: a soft wide ring just outside the outline
+	fovGlow.Visible = FOV.Glow
+	if FOV.Glow then
+		local gs = FOV.GlowSize
+		if FOV.GlowPulse then gs *= 0.6 + 0.4 * fovWave(fovClock * FOV.GlowPulseSpeed) end
+		local gd = diameter + outThick * 2
+		fovGlow.Size = UDim2.fromOffset(gd, gd)
+		fovGlow.Position = fovCircle.Position
+		fovGlowStroke.Thickness = math.max(gs, 0.5)
+		fovGlowStroke.Color = FOV.GlowUseOutline and outC1 or FOV.GlowColor
+		fovGlowStroke.Transparency = fade(FOV.GlowTransparency)
+	end
+
+	-- orbit dots around the circle
+	local dotCount = FOV.Dots and math.clamp(math.floor(FOV.DotCount), 1, FOV_DOT_MAX) or 0
+	local dotDir = FOV.DotReverse and -1 or 1
+	local dotGrad = FOV.OutlineGradient or FOV.RainbowOutline or FOV.OutlineCycle
+	for i = 1, FOV_DOT_MAX do
+		local d = fovDots[i]
+		if i <= dotCount then
+			local f = (i - 1) / dotCount
+			local a = fovClock * FOV.DotSpeed * dotDir + f * math.pi * 2
+			local r = radius + FOV.DotOffset
+			local s = FOV.DotSize
+			if FOV.DotWave then s *= 0.4 + 0.6 * (0.5 + 0.5 * fovWave(fovClock * FOV.DotSpeed * 2 - i * 0.6)) end
+			d.Size = UDim2.fromOffset(s, s)
+			d.Position = UDim2.fromOffset(pos.X + math.cos(a) * r, pos.Y + math.sin(a) * r)
+			d.BackgroundColor3 = dotGrad and outC1:Lerp(outC2, f) or outC1
+			d.BackgroundTransparency = fade(0)
+			d.Visible = true
+		else
+			d.Visible = false
+		end
+	end
+
+	-- fill
+	fovFill.Visible = FOV.Fill
+	if FOV.Fill then
+		local size = FOV.FillSize
+		if FOV.PulseFillSize then size += fovWave(fovClock * FOV.PulseFillSizeSpeed) * FOV.PulseFillSizeAmount end
+		size = math.clamp(size, 1, 100) / 100
+		fovFill.Size = UDim2.fromScale(size, size)
+		local trans = FOV.FillTransparency
+		if FOV.PulseFill then trans += fovWave(fovClock * FOV.PulseFillSpeed) * FOV.PulseFillAmount end
+		fovFill.BackgroundTransparency = fade(trans)
+		fovFillGrad.Enabled = FOV.FillGradient
+		if FOV.FillGradient then
+			fovFill.BackgroundColor3 = Color3.new(1, 1, 1)
+			fovFillGrad.Color = loopSeq(fillC1, fillC2)
+			if FOV.FillSpin then fovFillRot = (fovFillRot + dt * FOV.FillSpinSpeed) % 360 end
+			fovFillGrad.Rotation = fovFillRot
+		else
+			fovFill.BackgroundColor3 = fillC1
+		end
+	end
+
+	-- ripple ring: expands from the outline and fades out
+	fovRipple.Visible = FOV.Ripple
+	if FOV.Ripple then
+		local p = (fovClock * FOV.RippleSpeed) % 1
+		local d = diameter * (1 + FOV.RippleGrowth / 100 * p)
+		fovRipple.Size = UDim2.fromOffset(d, d)
+		fovRipple.Position = fovCircle.Position
+		fovRippleStroke.Color = outC1
+		fovRippleStroke.Transparency = fade(p)
+	end
+end)
+
+-- ── FOV settings UI (Visuals tab, right column) ─────────
+-- Each animation's sliders sit directly under its toggle; the library has no child-visibility
+-- dependency here, so they are always shown.
+local FovLeft = Tabs.Visuals:AddLeftGroupbox("FOV Circle")
+
+local function fovId(key) return "fov_" .. string.lower(key) end
+local function fovToggle(name, key)
+	FovLeft:AddToggle(fovId(key), {
+		Text = name, Default = FOV[key],
+		Callback = function(v) FOV[key] = v end,
+	})
+end
+local function fovSlider(name, key, min, max, dec, suffix)
+	FovLeft:AddSlider(fovId(key), {
+		Text = name, Min = min, Max = max, Default = FOV[key], Rounding = dec or 0, Suffix = suffix or "",
+		Callback = function(v) FOV[key] = v end,
+	})
+end
+local function fovColor(name, key)
+	FovLeft:AddLabel(name)
+	FovLeft:AddColorPicker(fovId(key), {
+		Default = FOV[key],
+		Callback = function(c) FOV[key] = c end,
+	})
+end
+
+fovToggle("Enabled", "Enabled")
+fovToggle("Follow Mouse", "FollowMouse")
+fovToggle("Fade In / Out", "FadeIn")
+fovSlider("Radius", "Radius", 10, 600, 0, "px")
+FovLeft:AddDropdown("fov_wave", {
+	Text = "Animation Wave", Values = { "Sine", "Triangle", "Saw", "Square", "Bounce", "Noise" }, Default = FOV.Wave,
+	Callback = function(v) FOV.Wave = v end,
+})
+
+fovToggle("Outline", "Outline")
+fovColor("Outline Color", "OutlineColor")
+fovSlider("Outline Size", "OutlineSize", 1, 10, 0, "px")
+fovSlider("Outline Transparency", "OutlineTransparency", 0, 1, 2)
+fovToggle("Outline Gradient", "OutlineGradient")
+fovColor("Outline Gradient Color 2", "OutlineColor2")
+
+fovToggle("Fill", "Fill")
+fovColor("Fill Color", "FillColor")
+fovSlider("Fill Size", "FillSize", 1, 100, 0, "%")
+fovSlider("Fill Transparency", "FillTransparency", 0, 1, 2)
+fovToggle("Fill Gradient", "FillGradient")
+fovColor("Fill Gradient Color 2", "FillColor2")
+
+fovToggle("Outline Gradient Spin", "OutlineSpin")
+fovSlider("Outline Spin Speed", "OutlineSpinSpeed", 10, 720, 0, "°/s")
+fovToggle("Fill Gradient Spin", "FillSpin")
+fovSlider("Fill Spin Speed", "FillSpinSpeed", 10, 720, 0, "°/s")
+fovToggle("Rainbow Outline", "RainbowOutline")
+fovToggle("Rainbow Fill", "RainbowFill")
+fovSlider("Rainbow Speed", "RainbowSpeed", 1, 20, 0)
+fovToggle("Pulse Size", "PulseSize")
+fovSlider("Pulse Size Amount", "PulseSizeAmount", 1, 100, 0, "px")
+fovSlider("Pulse Size Speed", "PulseSizeSpeed", 1, 15, 1)
+fovToggle("Pulse Outline Size", "PulseOutline")
+fovSlider("Pulse Outline Amount", "PulseOutlineAmount", 1, 8, 0, "px")
+fovSlider("Pulse Outline Speed", "PulseOutlineSpeed", 1, 15, 1)
+fovToggle("Breathe Outline", "BreatheOutline")
+fovSlider("Breathe Speed", "BreatheOutlineSpeed", 1, 15, 1)
+fovToggle("Pulse Fill Transparency", "PulseFill")
+fovSlider("Pulse Fill Amount", "PulseFillAmount", 0.05, 1, 2)
+fovSlider("Pulse Fill Speed", "PulseFillSpeed", 1, 15, 1)
+fovToggle("Pulse Fill Size", "PulseFillSize")
+fovSlider("Pulse Fill Size Amount", "PulseFillSizeAmount", 1, 100, 0, "%")
+fovSlider("Pulse Fill Size Speed", "PulseFillSizeSpeed", 1, 15, 1)
+fovToggle("Orbit", "Orbit")
+fovSlider("Orbit Radius", "OrbitRadius", 1, 100, 0, "px")
+fovSlider("Orbit Speed", "OrbitSpeed", 1, 15, 1)
+fovToggle("Wobble", "Wobble")
+fovSlider("Wobble Amount", "WobbleAmount", 1, 60, 0, "px")
+fovSlider("Wobble Speed", "WobbleSpeed", 1, 15, 1)
+fovToggle("Ripple", "Ripple")
+fovSlider("Ripple Growth", "RippleGrowth", 10, 300, 0, "%")
+fovSlider("Ripple Speed", "RippleSpeed", 0.1, 5, 1)
+fovToggle("Pop In", "PopIn")
+fovToggle("Heartbeat", "Heartbeat")
+fovSlider("Heartbeat Amount", "HeartbeatAmount", 1, 80, 0, "px")
+fovSlider("Beats / sec", "HeartbeatSpeed", 0.3, 4, 1)
+fovToggle("Blink", "Blink")
+fovSlider("Blink Min Visibility", "BlinkMin", 0, 1, 2)
+fovSlider("Blink Speed", "BlinkSpeed", 0.5, 20, 1)
+fovToggle("Outline Color Cycle", "OutlineCycle")
+fovToggle("Fill Color Cycle", "FillCycle")
+fovSlider("Cycle Speed", "CycleSpeed", 0.2, 15, 1)
+fovToggle("Outline Arc Spin", "ArcSpin")
+fovSlider("Arc Fade Length", "ArcLength", 0.05, 0.95, 2)
+fovSlider("Arc Spin Speed", "ArcSpinSpeed", 10, 720, 0, "°/s")
+
+fovToggle("Glow", "Glow")
+fovToggle("Glow Use Outline Color", "GlowUseOutline")
+fovColor("Glow Color", "GlowColor")
+fovSlider("Glow Size", "GlowSize", 1, 60, 0, "px")
+fovSlider("Glow Transparency", "GlowTransparency", 0, 1, 2)
+fovToggle("Glow Pulse", "GlowPulse")
+fovSlider("Glow Pulse Speed", "GlowPulseSpeed", 0.5, 15, 1)
+
+fovToggle("Orbit Dots", "Dots")
+fovSlider("Dot Count", "DotCount", 1, 32, 0)
+fovSlider("Dot Size", "DotSize", 2, 24, 0, "px")
+fovSlider("Distance From Ring", "DotOffset", -40, 80, 0, "px")
+fovSlider("Dot Speed", "DotSpeed", 0.1, 10, 1)
+fovToggle("Reverse Direction", "DotReverse")
+fovToggle("Dot Size Wave", "DotWave")
+
+-- ═══════════════════════════════════════════════════════
+--  UI — Misc tab: HUD and Environment
+-- ═══════════════════════════════════════════════════════
+local HudLeft = Tabs.Misc:AddLeftGroupbox("HUD")
+local EnvRight = Tabs.Misc:AddRightGroupbox("Environment")
+
+HudLeft:AddToggle("hud_statusbar", {
+	Text = "Status Bar",
+	Default = getgenv().Config.ShowStatusBar,
+	Callback = function(bool) getgenv().Config.ShowStatusBar = bool end,
+})
+HudLeft:AddToggle("hud_ticker", {
+	Text = "Ticker",
+	Default = getgenv().Config.ShowTicker,
+	Callback = function(bool) getgenv().Config.ShowTicker = bool end,
+})
+
+for _, preset in ENV_PRESETS do
+	EnvRight:AddButton({ Text = preset.name, Func = function() applyPreset(preset) end })
+end
+
+-- ═══════════════════════════════════════════════════════
+--  UI — Settings tab (XoneScriptK addons)
+-- ═══════════════════════════════════════════════════════
+local SettingsLeft = Tabs.Settings:AddLeftGroupbox("My Section")
+SettingsLeft:AddButton({
+	Text = "Test Notification",
+	Func = function() Library:Notify({ Title = "ElixU", Description = "Hello there", Time = 4 }) end,
+})
+SettingsLeft:AddButton({
+	Text = "Unload UI",
+	DoubleClick = true,
+	Func = function() Library:Unload() end,
+})
+
+ThemeManager:ApplyToTab(Tabs.Settings)
+SaveManager:ApplyToTab(Tabs.Settings)
+
+-- Load autoload after every control and Addon has been created.
+SaveManager:LoadAutoloadConfig()
+
+Library:Notify({ Title = "ElixU", Description = "Loaded successfully", Time = 4 })
+
+-- ═══════════════════════════════════════════════════════
+--  ACTIVITY TICKER
+--  Sits just below screen center (Y=55%)
+--  Format: [ ElixU ] : *action* to targetName
+--  White Code font, thin black stroke, no background
+--
+--  Action is derived from ragebot state:
+--    - locked target + ragebot enabled  → Ragebotting
+--    - locked target + ragebot disabled → Hunting
+--    - no target                        → Waiting
+--  Can be overridden externally: getgenv().TickerAction = "TP to player"
+-- ═══════════════════════════════════════════════════════
+-- Assigned further down, after the detector exists: (targetPlayer) -> className, detailText
+local tickerHook = nil
+local COL_NORMAL_CLASS = Color3.fromRGB(60, 220, 90)    -- green
+local COL_RAGE_CLASS   = Color3.fromRGB(235, 50, 50)    -- red, all non-normal classes
+local COL_POSITION     = Color3.fromRGB(190, 140, 255)  -- light purple, position/coord text
+local CLASS_COLORS = {
+    ["Normal Player"] = COL_NORMAL_CLASS,
+    ["Kicia User"]    = COL_RAGE_CLASS,
+    ["UE User"]       = COL_RAGE_CLASS,
+    ["SLYNC User"]    = COL_RAGE_CLASS,
+    ["Random Rage"]   = COL_RAGE_CLASS,
+}
+
+local ticker = Instance.new("TextLabel")
+ticker.Name                   = "ActivityTicker"
+ticker.AnchorPoint            = Vector2.new(0.5, 0)
+ticker.Position               = UDim2.new(0.5, 0, 0.55, 0)
+ticker.Size                   = UDim2.new(0, 620, 0, 34)
+ticker.TextWrapped            = true
+ticker.BackgroundTransparency = 1
+ticker.Text                   = "[ ElixU ] : *Waiting* to —"
+ticker.Font                   = Enum.Font.Code
+ticker.TextSize               = 13
+ticker.TextColor3             = Color3.fromRGB(255, 255, 255)
+ticker.TextStrokeTransparency = 0.2
+ticker.TextStrokeColor3       = Color3.fromRGB(0, 0, 0)
+ticker.TextXAlignment         = Enum.TextXAlignment.Center
+ticker.RichText               = true
+ticker.Parent                 = gui
+
+local function updateTicker(targetPlayer)
+    if not getgenv().Config.ShowTicker then ticker.Visible = false; return end
+    ticker.Visible = true
+    local action
+    if getgenv().TickerAction then
+        action = getgenv().TickerAction
+    elseif targetPlayer then
+        action = getgenv().Config.Enabled and "Ragebotting" or "Hunting"
+    else
+        action = "Waiting"
+    end
+    local targetName = targetPlayer and targetPlayer.Name or "—"
+    local cls, detail
+    if tickerHook then cls, detail = tickerHook(targetPlayer) end
+    local classColor = CLASS_COLORS[cls or "Normal Player"] or CLASS_COLORS["Normal Player"]
+    local hex = string.format("#%02X%02X%02X", classColor.R*255, classColor.G*255, classColor.B*255)
+    local posHex = string.format("#%02X%02X%02X", COL_POSITION.R*255, COL_POSITION.G*255, COL_POSITION.B*255)
+
+    local line1 = "[ ElixU ] : *" .. action .. "* to " .. targetName
+    if cls then
+        line1 = line1 .. '  <font color="' .. hex .. '">(' .. cls .. ")</font>"
+    end
+
+    if detail then
+        -- wrap numeric/position fragments (coords, studs, rad/s) in the purple position color
+        detail = detail:gsub("(%-?%d+%.?%d*%s?studs)", '<font color="'..posHex..'">%1</font>')
+        detail = detail:gsub("(r=%-?%d+%.?%d*%s?@%-?%d+%.?%d*%s?rad/s)", '<font color="'..posHex..'">%1</font>')
+    end
+
+    ticker.Text = detail and (line1 .. "\n" .. detail) or line1
+end
+
+-- ═══════════════════════════════════════════════════════
+--  STATUS BAR (bottom-center)
+-- ═══════════════════════════════════════════════════════
+local BAR_W, BAR_H = 290, 56
+
+local bar = Instance.new("Frame")
+bar.Name                   = "StatusBar"
+bar.AnchorPoint            = Vector2.new(0.5, 1)
+bar.Position               = UDim2.new(0.5, 0, 1, -14)
+bar.Size                   = UDim2.new(0, BAR_W, 0, BAR_H)
+bar.BackgroundColor3       = Color3.fromRGB(12, 12, 14)
+bar.BackgroundTransparency = 0
+bar.BorderSizePixel        = 0
+bar.ClipsDescendants       = true
+bar.Visible                = false
+bar.Parent                 = gui
+
+-- Heavily rounded corners, thin white outline, white shade background
+Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 18)
+
+local barStroke = Instance.new("UIStroke")
+barStroke.Color        = Color3.fromRGB(255, 255, 255)
+barStroke.Thickness     = 0.75
+barStroke.Transparency  = 0.5
+barStroke.Parent       = bar
+
+local barShade = Instance.new("Frame")
+barShade.Name                   = "Shade"
+barShade.Size                   = UDim2.new(1, 0, 1, 0)
+barShade.BackgroundColor3       = Color3.fromRGB(255, 255, 255)
+barShade.BackgroundTransparency = 0.95
+barShade.BorderSizePixel        = 0
+barShade.ZIndex                 = 0
+barShade.Parent                 = bar
+Instance.new("UIGradient", barShade).Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(255,255,255)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(70, 70, 80)),
+})
+
+local avatar = Instance.new("ImageLabel")
+avatar.Name             = "Avatar"
+avatar.AnchorPoint      = Vector2.new(0, 0.5)
+avatar.Position         = UDim2.new(0, 6, 0.5, 0)
+avatar.Size             = UDim2.new(0, 44, 0, 44)
+avatar.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+avatar.BorderSizePixel  = 0
+avatar.Image            = ""
+avatar.Parent           = bar
+Instance.new("UICorner", avatar).CornerRadius = UDim.new(0, 10)
+
+local usernameL = Instance.new("TextLabel")
+usernameL.Name                   = "Username"
+usernameL.AnchorPoint            = Vector2.new(0, 0)
+usernameL.Position               = UDim2.new(0, 56, 0, 7)
+usernameL.Size                   = UDim2.new(1, -120, 0, 14)
+usernameL.BackgroundTransparency = 1
+usernameL.Text                   = ""
+usernameL.Font                   = Enum.Font.Code
+usernameL.TextSize               = 12
+usernameL.TextColor3             = Color3.fromRGB(255, 255, 255)
+usernameL.TextXAlignment         = Enum.TextXAlignment.Left
+usernameL.TextTruncate           = Enum.TextTruncate.AtEnd
+usernameL.Parent                 = bar
+
+local barTrack = Instance.new("Frame")
+barTrack.Name             = "HPTrack"
+barTrack.AnchorPoint      = Vector2.new(0, 0)
+barTrack.Position         = UDim2.new(0, 56, 0, 27)
+barTrack.Size             = UDim2.new(1, -126, 0, 10)
+barTrack.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+barTrack.BorderSizePixel  = 0
+barTrack.ClipsDescendants = true
+barTrack.Parent           = bar
+
+local barTrackStroke = Instance.new("UIStroke")
+barTrackStroke.Color     = Color3.fromRGB(255, 255, 255)
+barTrackStroke.Thickness = 0.8
+barTrackStroke.Parent    = barTrack
+
+local barFill = Instance.new("Frame")
+barFill.Name             = "HPFill"
+barFill.Size             = UDim2.new(1, 0, 1, 0)
+barFill.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+barFill.BorderSizePixel  = 0
+barFill.Parent           = barTrack
+
+local barGrad = Instance.new("UIGradient")
+barGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0.00, Color3.fromRGB(0,   200, 0)),
+    ColorSequenceKeypoint.new(0.38, Color3.fromRGB(200, 200, 0)),
+    ColorSequenceKeypoint.new(0.58, Color3.fromRGB(245, 245, 230)),
+    ColorSequenceKeypoint.new(1.00, Color3.fromRGB(210, 20,  20)),
+})
+barGrad.Parent = barFill
+
+local hpText = Instance.new("TextLabel")
+hpText.Name                   = "HPText"
+hpText.AnchorPoint            = Vector2.new(0, 0)
+hpText.Position               = UDim2.new(1, -62, 0, 26)
+hpText.Size                   = UDim2.new(0, 58, 0, 12)
+hpText.BackgroundTransparency = 1
+hpText.Text                   = "100/100"
+hpText.Font                   = Enum.Font.Code
+hpText.TextSize               = 11
+hpText.TextColor3             = Color3.fromRGB(255, 255, 255)
+hpText.TextXAlignment         = Enum.TextXAlignment.Right
+hpText.Parent                 = bar
+
+local barState = { currentTarget = nil, lastAvatarUser = nil }
+
+local function updateBar(targetPlayer)
+    if not getgenv().Config.ShowStatusBar then
+        bar.Visible = false
+        barState.currentTarget = nil
+        return
+    end
+    if not targetPlayer then
+        bar.Visible = false
+        barState.currentTarget = nil
+        return
+    end
+    bar.Visible = true
+    barState.currentTarget = targetPlayer
+    usernameL.Text = targetPlayer.Name
+
+    if barState.lastAvatarUser ~= targetPlayer then
+        barState.lastAvatarUser = targetPlayer
+        avatar.Image = ""
+        task.spawn(function()
+            local ok, thumb = pcall(function()
+                return plrs:GetUserThumbnailAsync(
+                    targetPlayer.UserId,
+                    Enum.ThumbnailType.HeadShot,
+                    Enum.ThumbnailSize.Size100x100
+                )
+            end)
+            if ok and thumb then avatar.Image = thumb end
+        end)
+    end
+
+    local pChar = targetPlayer.Character
+    if pChar then
+        local hum = pChar:FindFirstChildWhichIsA("Humanoid")
+        if hum then
+            local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            barFill.Size = UDim2.new(pct, 0, 1, 0)
+            hpText.Text  = math.floor(hum.Health) .. "/" .. math.floor(hum.MaxHealth)
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════
+--  RAGEBOT v2 — orbit, anti-ragebot, multi-hitbox, priority
+-- ═══════════════════════════════════════════════════════
+local slots = { Primary = 1, Secondary = 2, Melee = 3 }
+local function getSlotNumber()
+    return slots[getgenv().Config.WeaponSlot] or 3
+end
+
+task.spawn(function()
+    local lf = FighterController.LocalFighter
+    while not lf do task.wait(0.1); lf = FighterController.LocalFighter end
+    pcall(function() lf:EquipItem(getSlotNumber()) end)
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if not getgenv().Config.Enabled then continue end
+        local lf = FighterController.LocalFighter
+        if lf then pcall(function() lf:EquipItem(getSlotNumber()) end) end
+    end
+end)
+
+local lastFire   = 0
+local deflecting = {}
+-- ragebotter detection: track rapid CFrame changes on other players' roots
+local rbDetect   = {}   -- [player] = { samples={}, flagged=bool }
+local orbitAngle = 0    -- current orbit angle in radians
+local evadeDebugAt = 0
+local lastEvade  = nil
+-- Panic retreat state: set the instant a teleport lands too close to us. Read every Heartbeat
+-- while active to keep pushing our server position away, independent of the normal target logic.
+local panicUntil   = 0
+local panicAwayDir  = Vector3.new(1, 0, 0)
+local panicTriggerAt = 0
+local panicWho       = nil   -- { t, mode, kind } set by the Heartbeat, read by the ticker
+local knifeUser  = {}   -- [player] = true while their equipped item looks like a knife
+local lastTargetPlayer = nil  -- hysteresis: stops the target flipping every frame as labels change
+local innerBlockedSince = nil -- watchdog for the weapon-cooldown gate
+local lastShot   = nil  -- { t, kind, n, lead, ambush } describes the most recent fire action
+
+plrs.PlayerRemoving:Connect(function(player)
+    deflecting[player] = nil
+    rbDetect[player]   = nil
+    knifeUser[player]  = nil
+end)
+
+-- ── Ragebot detector ────────────────────────────────────
+-- Two fingerprint methods stacked:
+--
+-- [A] Position teleport sampling (Kicia-style ragebots)
+--     Root teleports >8 studs 3+ times in 1 second → flagged.
+--
+-- [B] UE / frame-budget ragebot fingerprint
+--     UE runs on schedulerFrame (Heartbeat counter). Its fire
+--     pattern is frame-aligned: it fires at a fixed frame offset
+--     repeating every N frames. We detect this by tracking how
+--     many frames elapse between each damage-tick the target
+--     receives (health drop events). A fixed-interval pattern
+--     with low variance → UE-style ragebot. We also check
+--     sharedEnv for the UE control table directly.
+--
+-- Either method sets flagged = true.
+-- Teleport = a jump that no ability produces. Dashes, flight and speed abilities move a few
+-- studs per frame; a spoof jumps tens of studs in ONE sample. All values UNCALIBRATED for this game:
+local RB_TELEPORT_MIN_DIST  = 30    -- studs moved in a single sample
+local RB_TELEPORT_MIN_SPEED = 400   -- studs/second implied by that jump
+local RB_MAX_SAMPLE_DT      = 0.25  -- ignore samples after a lag spike (positions replicate in lumps)
+local RB_FLAG_COUNT         = 3     -- teleports inside the window to call it Kicia-style
+local RB_WINDOW             = 1     -- seconds
+local MAX_LEAD_SPEED        = 180   -- cap on speed used for aim lead (studs/s)
+
+-- UE frame-pattern constants. Disabled by default (Config.AntiRagebot.UEHeuristic):
+-- it measures when the TARGET takes damage, which is caused by whoever shoots them (us included),
+-- so it can't tell what the target's own cheat does.
+local UE_SAMPLE_MIN      = 4
+local UE_VARIANCE_MAX    = 2.5
+
+-- Void flicker (SLYNC hides at an OOB part, Y=-5000 or Y=1073741824). Measured RELATIVE to our own
+-- height so a map built at high or low Y never counts everyone as "in the void".
+local VOID_REL_Y        = 1500
+local VOID_POP_COUNT    = 2
+local VOID_POP_WINDOW   = 4
+local POP_AMBUSH_WINDOW = 0.25
+
+local frameCount = 0
+runS.Heartbeat:Connect(function() frameCount = frameCount + 1 end)
+
+local function newDetectState(pChar, pRoot, pHum, now)
+    return {
+        char = pChar, lastPos = pRoot.Position, hits = {}, flagged = false,
+        lastHp = pHum and pHum.Health or 0, lastDmgFrame = nil, dmgGaps = {},
+        inVoid = false, popTimes = {}, lastPopAt = 0,
+        lastT = now, vel = Vector3.zero,
+        class = "Normal Player", classUntil = 0,
+    }
+end
+
+local function sampleRagebotDetect(player)
+    local cfgAR = getgenv().Config.AntiRagebot
+    if not cfgAR.Enabled then return end
+    local pChar = player.Character
+    if not pChar then return end
+    local pRoot = pChar:FindFirstChild("HumanoidRootPart")
+    local pHum  = pChar:FindFirstChildWhichIsA("Humanoid")
+    if not pRoot then return end
+
+    local now = tick()
+    local rd  = rbDetect[player]
+    -- new character (respawn) = fresh state, so a spawn teleport never counts
+    if not rd or rd.char ~= pChar then
+        rbDetect[player] = newDetectState(pChar, pRoot, pHum, now)
+        return
+    end
+
+    local prevPos    = rd.lastPos
+    local dist       = (pRoot.Position - prevPos).Magnitude
+    local dtMeasured = now - rd.lastT
+    rd.lastPos = pRoot.Position
+    rd.lastT   = now
+
+    -- dead players ragdoll and fall: never judge them
+    if pHum and pHum.Health <= 0 then
+        rd.vel, rd.inVoid, rd.hits, rd.popTimes = Vector3.zero, false, {}, {}
+        rd.class, rd.flagged = "Normal Player", false
+        return
+    end
+
+    -- void check relative to our own height
+    local myRoot = lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart")
+    local nowInVoid = myRoot ~= nil and math.abs(pRoot.Position.Y - myRoot.Position.Y) > VOID_REL_Y
+
+    -- a lag spike makes replicated positions arrive in lumps: skip the sample entirely
+    local laggy = dtMeasured <= 0 or dtMeasured > RB_MAX_SAMPLE_DT
+    local isTeleport = (not laggy) and dist >= RB_TELEPORT_MIN_DIST
+        and (dist / dtMeasured) >= RB_TELEPORT_MIN_SPEED
+
+    if (not laggy) and (not isTeleport) and (not nowInVoid) and not rd.inVoid then
+        rd.vel = (pRoot.Position - prevPos) / dtMeasured
+    else
+        rd.vel = Vector3.zero
+    end
+
+    -- [C] void flicker: alive player leaves the void and reappears
+    if rd.inVoid and not nowInVoid then
+        table.insert(rd.popTimes, now)
+        rd.lastPopAt = now
+    end
+    rd.inVoid = nowInVoid
+    local keptPops = {}
+    for _, t in rd.popTimes do
+        if now - t <= VOID_POP_WINDOW then table.insert(keptPops, t) end
+    end
+    rd.popTimes = keptPops
+    local voidFlag = #rd.popTimes >= VOID_POP_COUNT
+
+    -- [D] TP-on-top panic: a teleport landing right next to our own real position is an immediate
+    -- threat regardless of how many times it has happened before. We cannot undo a hit that already
+    -- resolved before this sample arrived (network delay), only react from this frame on.
+    local cfgTP = getgenv().Config.TPThreat
+    if cfgTP and cfgTP.Enabled and isTeleport and myRoot then
+        local distToUs = (pRoot.Position - myRoot.Position).Magnitude
+        if distToUs <= cfgTP.DangerRadius then
+            rd.class, rd.classUntil, rd.flagged = "Random Rage", now + 5, true
+            panicUntil     = now + cfgTP.RetreatTime
+            panicTriggerAt = now
+            panicWho       = player
+            local away = Vector3.new(myRoot.Position.X - pRoot.Position.X, 0, myRoot.Position.Z - pRoot.Position.Z)
+            panicAwayDir = away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)
+        end
+    end
+
+    -- [A] teleport spam (entering/leaving the void is handled by [C], not counted here)
+    if isTeleport and not nowInVoid and not rd.inVoid then
+        table.insert(rd.hits, now)
+    end
+    local pruned = {}
+    for _, t in rd.hits do
+        if now - t <= RB_WINDOW then table.insert(pruned, t) end
+    end
+    rd.hits = pruned
+
+    -- [B] UE frame-pattern heuristic: off unless explicitly enabled
+    local ueFlag = false
+    if cfgAR.UEHeuristic == true and pHum then
+        local hp = pHum.Health
+        if hp < rd.lastHp then
+            if rd.lastDmgFrame then
+                table.insert(rd.dmgGaps, frameCount - rd.lastDmgFrame)
+                if #rd.dmgGaps > 12 then table.remove(rd.dmgGaps, 1) end
+            end
+            rd.lastDmgFrame = frameCount
+        end
+        rd.lastHp = hp
+        if #rd.dmgGaps >= UE_SAMPLE_MIN then
+            local sum = 0
+            for _, g in rd.dmgGaps do sum = sum + g end
+            local mean = sum / #rd.dmgGaps
+            local varSum = 0
+            for _, g in rd.dmgGaps do varSum = varSum + (g - mean)^2 end
+            ueFlag = (varSum / #rd.dmgGaps) <= UE_VARIANCE_MAX
+        end
+    end
+
+    -- Classification: "matches the pattern I built a counter for", not a proven identity.
+    -- Void flicker first because the hide/pop cycle also moves the root a long way.
+    local kiciaFlag  = #rd.hits >= RB_FLAG_COUNT
+    local weakSignal = #rd.hits >= 2 or #rd.popTimes >= 1
+    local cls = "Normal Player"
+    if voidFlag then
+        cls = "SLYNC User"
+    elseif kiciaFlag and ueFlag then
+        cls = "Random Rage"
+    elseif kiciaFlag then
+        cls = "Kicia User"
+    elseif ueFlag then
+        cls = "UE User"
+    elseif weakSignal then
+        cls = "Random Rage"
+    end
+    if cls ~= "Normal Player" then
+        rd.class = cls
+        rd.classUntil = now + 3
+    elseif now > rd.classUntil then
+        rd.class = "Normal Player"
+    end
+    rd.flagged = rd.class ~= "Normal Player"
+end
+
+local function isLikelyRagebotter(player)
+    local rd = rbDetect[player]
+    return rd and rd.flagged or false
+end
+
+local function isInVoid(player)
+    local rd = rbDetect[player]
+    return rd ~= nil and rd.inVoid
+end
+
+local function recentlyPopped(player)
+    local rd = rbDetect[player]
+    return rd ~= nil and tick() - rd.lastPopAt <= POP_AMBUSH_WINDOW
+end
+
+local function getMeasuredVelocity(player)
+    local rd = rbDetect[player]
+    local v = rd and rd.vel or Vector3.zero
+    if v.Magnitude > MAX_LEAD_SPEED then v = v.Unit * MAX_LEAD_SPEED end
+    return v
+end
+
+local function getRageClass(player)
+    local rd = rbDetect[player]
+    return rd and rd.class or "Normal Player"
+end
+
+-- ── Deflection tracker ──────────────────────────────────
+local function updateDeflection()
+    if not FighterController or not FighterController.Objects then return end
+    for _, fighterObj in FighterController.Objects do
+        local player = fighterObj.Player
+        if not player then continue end
+        if not fighterObj.Entity
+            or not fighterObj.Entity:IsAlive()
+            or fighterObj:Get("IsSpectating") then
+            deflecting[player] = false
+            continue
+        end
+        local equipped     = fighterObj.EquippedItem
+        local isKatana     = equipped and equipped.ViewModel and equipped.ViewModel.Name == "Katana"
+        local isDeflecting = false
+        if isKatana then
+            isDeflecting = (equipped._attack_cooldown and equipped._attack_cooldown > tick()) or false
+        end
+        deflecting[player] = isDeflecting
+        local vmName = equipped and equipped.ViewModel and equipped.ViewModel.Name
+        knifeUser[player] = type(vmName) == "string" and string.find(vmName, "Knife", 1, true) ~= nil
+        sampleRagebotDetect(player)
+    end
+end
+
+-- ── Team / enemy check ──────────────────────────────────
+local function isEnemy(player)
+    if player == lplr then return false end
+    local duel        = SpectateController.CurrentDuelSubject
+    local localDueler = duel and duel:GetDueler(lplr)
+    local localTeam   = localDueler and localDueler:Get("TeamID") or nil
+    if localTeam and duel and duel.Duelers then
+        for _, dueler in duel.Duelers do
+            if dueler.Player == player then
+                return dueler:Get("TeamID") ~= localTeam
+            end
+        end
+    end
+    local pTeam = player:GetAttribute("TeamID")
+    local lTeam = lplr:GetAttribute("TeamID")
+    if pTeam and lTeam then return pTeam ~= lTeam end
+    return true
+end
+
+-- ── Melee detection (Melee Reach) ───────────────────────
+-- Is the item we are holding on the melee list? Returns isMelee, item, viewModelName.
+local function equippedMelee()
+    local lf   = FighterController and FighterController.LocalFighter
+    local item = lf and lf.EquippedItem
+    if not item then return false, nil, nil end
+    local ok, name = pcall(function() return item.ViewModel and item.ViewModel.Name end)
+    if ok and type(name) == "string" then
+        for _, n in getgenv().Config.MeleeReach.Names do
+            if string.find(name, n, 1, true) then return true, item, name end
+        end
+    end
+    return false, item, ok and name or nil
+end
+
+-- Ragebot-linked reach: Melee Reach on, Ragebot on, and the Weapon dropdown says Melee or the held item is on the melee list.
+local function meleeReachWithRagebot()
+    local c = getgenv().Config
+    return c.MeleeReach.Enabled and c.Enabled and (c.WeaponSlot == "Melee" or (equippedMelee()))
+end
+
+-- Exactly the "Knife", not any other melee item (Katana included): the only weapon Always
+-- Backstab is defined for, since it's the only one this file has a confirmed name for.
+local function weHaveKnifeEquipped()
+    local lf   = FighterController and FighterController.LocalFighter
+    local item = lf and lf.EquippedItem
+    if not item then return false end
+    local ok, name = pcall(function() return item.ViewModel and item.ViewModel.Name end)
+    return ok and name == "Knife"
+end
+
+-- Position directly behind the target's own facing: the generic "behind the back" spot any
+-- backstab check would need, at the configured strike distance and height.
+local function backstabPos(targetRoot, distance, height)
+    return targetRoot.Position - targetRoot.CFrame.LookVector * distance + Vector3.new(0, height or 0, 0)
+end
+
+-- ── Target selection ────────────────────────────────────
+-- Priority order (all configurable):
+--   1. Ragebot users (if PreferRagebotters)
+--   2. Lowest HP (if PreferLowHP)
+--   3. Closest distance
+local function getClosestTarget()
+    local char   = lplr.Character
+    if not char then return nil, nil, nil end
+    local myRoot = char:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return nil, nil, nil end
+
+    local cfg     = getgenv().Config.TargetPriority
+    local best    = nil
+    local bestRoot, bestHead = nil, nil
+    local bestScore = math.huge
+    local meleeMax  = meleeReachWithRagebot() and getgenv().Config.MeleeReach.Distance or nil
+
+    for _, player in plrs:GetPlayers() do
+        if not isEnemy(player) then continue end
+        local pChar = player.Character
+        if not pChar then continue end
+        local pRoot = pChar:FindFirstChild("HumanoidRootPart")
+        local pHead = pChar:FindFirstChild("Head")
+        local pHum  = pChar:FindFirstChildWhichIsA("Humanoid")
+        if not (pRoot and pHead and pHum and pHum.Health > 0) then continue end
+
+        local dist = (myRoot.Position - pRoot.Position).Magnitude
+        if dist > (meleeMax or cfg.MaxDistance) then continue end
+        if isInVoid(player) then continue end   -- hiding: unhittable, don't waste shots
+
+        -- score: lower = higher priority
+        local score = dist
+        if player == lastTargetPlayer then score = score - 60 end
+        if cfg.PreferRagebotters and isLikelyRagebotter(player) then
+            score = score - 300   -- massive priority boost
+        end
+        if cfg.PreferLowHP then
+            local hpPct = pHum.Health / math.max(pHum.MaxHealth, 1)
+            score = score + hpPct * 100
+        end
+
+        local ai = getgenv().Config.AIRagebot
+        if ai.Enabled then
+            local hpPct = pHum.Health / math.max(pHum.MaxHealth, 1)
+            if deflecting[player] then score = score - 250 end                        -- mid-attack: the real threat right now
+            if hpPct * 100 <= ai.FinishHealthPercent then score = score - 150 end      -- near death: worth finishing over a fresh target
+        end
+
+        if score < bestScore then
+            bestScore = score
+            best      = player
+            bestRoot  = pRoot
+            bestHead  = pHead
+        end
+    end
+    lastTargetPlayer = best
+    return best, bestRoot, bestHead
+end
+
+-- ── Knife/desync detection ──────────────────────────────
+local function hasKnifeViewModel(targetPlayer)
+    if not targetPlayer then return false end
+    local viewModels = ws:FindFirstChild("ViewModels")
+    if not viewModels then return false end
+    for _, model in viewModels:GetChildren() do
+        if model:IsA("Model")
+            and string.find(model.Name, targetPlayer.Name, 1, true)
+            and string.find(model.Name, "Knife", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Two independent signals: the fighter's equipped item, and the original ViewModels folder check.
+local function isKnifeUser(player)
+    return knifeUser[player] == true or hasKnifeViewModel(player)
+end
+
+
+-- ── Spoof safety ────────────────────────────────────────
+-- Our server-side CFrame is moved for a frame; if that spot is NaN, below the kill height,
+-- absurdly far, or over nothing, we die. UNCALIBRATED margins, tune for your map.
+local SPOOF_VOID_MARGIN = 100   -- studs above workspace.FallenPartsDestroyHeight
+local SPOOF_MAX_DIST    = 600   -- max distance from our real position
+local SPOOF_GROUND_RAY  = 200   -- ground must exist this far below the spoof point
+
+local function isSafeSpoofPos(pos, myRoot, rayLen, maxDist)
+    if pos.X ~= pos.X or pos.Y ~= pos.Y or pos.Z ~= pos.Z then return false end
+    if pos.Y < ws.FallenPartsDestroyHeight + SPOOF_VOID_MARGIN then return false end
+    if (pos - myRoot.Position).Magnitude > (maxDist or SPOOF_MAX_DIST) then return false end
+    local ignore = {}
+    for _, pl in plrs:GetPlayers() do
+        if pl.Character then ignore[#ignore + 1] = pl.Character end
+    end
+    local vms = ws:FindFirstChild("ViewModels")
+    if vms then ignore[#ignore + 1] = vms end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    local hit = ws:Raycast(pos, Vector3.new(0, -(rayLen or SPOOF_GROUND_RAY), 0), params)
+    return hit ~= nil, hit
+end
+
+-- ── Hazard evasion (explosions, Molotov flames, area damage) ─────────
+-- Area damage is decided by where the SERVER thinks we are. The spoof trick already controls that,
+-- so when our intended server position is inside a hazard we move it out (or hide) for that frame.
+-- LIMIT: this does nothing if the game computes damage from the client's real position or from
+-- a source this scan can't see. Explosion/Fire instances are generic Roblox classes; everything
+-- else is matched by NAME and the real names in this game are UNKNOWN (use Hazard.LogNewNames).
+local hazards = {}   -- [instance] = { kind, getPos, radius, expires }
+
+local function isCharacterPart(inst)
+    local m = inst
+    while m and m ~= ws do
+        if m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") then return true end
+        m = m.Parent
+    end
+    return false
+end
+
+local function registerHazard(inst)
+    local cfg = getgenv().Config.Hazard
+    if not cfg or not cfg.Enabled then return end
+    if cfg.LogNewNames then
+        print(string.format("[ElixU hazard-log] %s '%s' (%s)", inst.ClassName, inst.Name, inst:GetFullName()))
+    end
+    local now = tick()
+    if inst:IsA("Explosion") then
+        hazards[inst] = { kind = "explosion", getPos = function() return inst.Position end,
+            radius = math.max(inst.BlastRadius, 4), expires = now + 3 }
+    elseif inst:IsA("Fire") then
+        local part = inst.Parent
+        if part and part:IsA("BasePart") and not isCharacterPart(part) then
+            hazards[inst] = { kind = "fire", getPos = function() return part.Position end,
+                radius = math.max(inst.Size, cfg.FireRadiusMin), expires = now + 20 }
+        end
+    elseif inst:IsA("BasePart") or inst:IsA("Model") then
+        local lname = string.lower(inst.Name)
+        for _, pat in cfg.NamePatterns do
+            if string.find(lname, pat, 1, true) then
+                if isCharacterPart(inst) then return end   -- held items belong to players, not the map
+                local getPos
+                if inst:IsA("BasePart") then
+                    getPos = function() return inst.Position end
+                else
+                    getPos = function() return inst:GetPivot().Position end
+                end
+                hazards[inst] = { kind = pat, getPos = getPos, radius = cfg.NamedRadius, expires = now + 8 }
+                return
+            end
+        end
+    end
+end
+
+ws.DescendantAdded:Connect(function(inst) pcall(registerHazard, inst) end)
+
+local function firstThreat(p, margin)
+    local now = tick()
+    for inst, h in hazards do
+        if h.expires < now or inst.Parent == nil then
+            hazards[inst] = nil
+        else
+            local ok, hp = pcall(h.getPos)
+            if ok and typeof(hp) == "Vector3" and (p - hp).Magnitude < h.radius + margin then
+                return h, hp
+            end
+        end
+    end
+    return nil, nil
+end
+
+-- Returns (cf, mode, kind). mode: nil = no threat, "escape" = moved out sideways,
+-- "hide" = sky hide, "trapped" = threatened and nowhere safe found (candidate returned unchanged).
+local function evadeHazards(candidateCF, myRoot, targetRoot)
+    local cfg = getgenv().Config.Hazard
+    if not cfg or not cfg.Enabled then return candidateCF, nil, nil end
+    local margin = cfg.Margin
+    local pos = candidateCF and candidateCF.Position or myRoot.Position
+    local h0 = firstThreat(pos, margin)
+    if not h0 then return candidateCF, nil, nil end
+    local kind = h0.kind
+
+    -- push out of each hazard in turn (up to 4 overlapping ones), horizontally
+    local p = pos
+    for _ = 1, 4 do
+        local h, hp = firstThreat(p, margin)
+        if not h then break end
+        local away = Vector3.new(p.X - hp.X, 0, p.Z - hp.Z)
+        if away.Magnitude < 0.1 then away = Vector3.new(1, 0, 0) end
+        p = Vector3.new(hp.X, p.Y, hp.Z) + away.Unit * (h.radius + margin + 2)
+    end
+    -- Escape spots must be close, on our own level, and have ground right below (no drops, no far moves).
+    local shift = (p - pos).Magnitude
+    local okEsc, hit = false, nil
+    if shift <= cfg.EscapeMaxShift and not firstThreat(p, margin) then
+        okEsc, hit = isSafeSpoofPos(p, myRoot, cfg.EscapeGroundRay, cfg.EscapeMaxShift + 60)
+        if okEsc and hit and math.abs(hit.Position.Y - myRoot.Position.Y) > 25 then okEsc = false end
+    end
+    if okEsc then
+        local cf
+        if targetRoot then
+            cf = CFrame.lookAt(p, targetRoot.Position)
+        else
+            cf = CFrame.new(p, p + (candidateCF or myRoot.CFrame).LookVector)
+        end
+        return cf, "escape", kind
+    end
+
+    if cfg.AllowSkyHide then
+        local hp2 = Vector3.new(pos.X, pos.Y + cfg.HideHeight, pos.Z)
+        if hp2.X == hp2.X and hp2.Y == hp2.Y and hp2.Z == hp2.Z and not firstThreat(hp2, margin) then
+            return CFrame.new(hp2), "hide", kind
+        end
+    end
+    return candidateCF, "trapped", kind
+end
+
+-- One pending restore at a time. If two Heartbeats run before a render step, the old code
+-- saved the already-spoofed CFrame as "original" and left us at the spoof spot for good.
+local spoofState = nil
+local function restoreSpoof()
+    local st = spoofState
+    spoofState = nil
+    pcall(function() runS:UnbindFromRenderStep("__restore") end)
+    if st and st.root and st.root.Parent then
+        st.root.CFrame      = st.cf
+        st.root.Velocity    = st.vel
+        st.root.RotVelocity = st.rotVel
+    end
+end
+
+-- ── Self-preservation ────────────────────────────────────
+-- Watches OUR OWN Humanoid. The position spoof above is what exposes us to a kill: it puts
+-- our server position next to an enemy while our screen shows us somewhere else, so we can't
+-- see or react to anything they do. If our Health drops anyway, the safest reaction is to stop
+-- spoofing immediately, not to guess why it happened.
+local holdOffUntil  = 0
+local lastOwnHealth = nil
+local ownHumConns   = {}
+
+local function clearOwnHumConns()
+    for _, c in ownHumConns do pcall(function() c:Disconnect() end) end
+    ownHumConns = {}
+end
+
+local function onOwnDamaged()
+    local safety = getgenv().Config.Safety
+    if not (safety and safety.Enabled and safety.RetreatOnHit) then return end
+    if spoofState then restoreSpoof() end
+    holdOffUntil = math.max(holdOffUntil, tick() + (safety.HoldOffTime or 0.6))
+end
+
+local function hookOwnCharacter(char)
+    clearOwnHumConns()
+    holdOffUntil  = 0
+    lastOwnHealth = nil
+    task.spawn(function()
+        local hum = char:FindFirstChildWhichIsA("Humanoid") or char:WaitForChild("Humanoid", 10)
+        if not hum or not char.Parent or char ~= lplr.Character then return end
+        lastOwnHealth = hum.Health
+        table.insert(ownHumConns, hum.HealthChanged:Connect(function(hp)
+            if lastOwnHealth and hp < lastOwnHealth then onOwnDamaged() end
+            lastOwnHealth = hp
+        end))
+        table.insert(ownHumConns, hum.Died:Connect(onOwnDamaged))
+    end)
+end
+
+lplr.CharacterAdded:Connect(hookOwnCharacter)
+lplr.CharacterRemoving:Connect(function()
+    clearOwnHumConns()
+    if spoofState then restoreSpoof() end
+end)
+if lplr.Character then hookOwnCharacter(lplr.Character) end
+
+-- ── Fire helper ─────────────────────────────────────────
+-- Builds and sends one UseItem remote call with the given
+-- origin CFrame and aimed world position.
+-- ── Weapon Visuals: Hide ─────────────────────────────────
+-- Character only now: body and clothing, not the weapon. LocalTransparencyModifier only
+-- affects what WE see, never other players, and needs no saved-original bookkeeping to undo.
+-- Bound to RenderStep at a very late priority, after Camera, instead of Heartbeat: in first
+-- person this game's own view code most likely re-shows some of these parts each frame (that's
+-- the standard way a custom first-person camera keeps your own legs/shadow visible while
+-- hiding your head), and a plain Heartbeat connection has no guaranteed order against that.
+-- Running after it means our write is the one that actually sticks.
+local function wvHideEverything(hide)
+    local char = lplr.Character
+    if not char then return end
+    for _, d in char:GetDescendants() do
+        if d:IsA("BasePart") then pcall(function() d.LocalTransparencyModifier = hide and 1 or 0 end) end
+    end
+end
+
+runS:BindToRenderStep("ElixU_WVHide", Enum.RenderPriority.Last.Value + 1, function()
+    wvHideEverything(getgenv().Config.WeaponVisuals.Hide == true)
+end)
+
+-- ── Weapon Visuals: Chams ────────────────────────────────
+-- Same real path as Hide: EquippedItem.ViewModel.Model. Split is the plain "name contains arm"
+-- check — the one classification that was actually confirmed separating hand from gun before;
+-- anything whose name doesn't say "arm" (a clothing mesh, say) counts as Gun here. Use "Log
+-- Weapon Model Parts" and tell me the real name if something lands in the wrong bucket.
+local function resolveViewModelGroups()
+    local arms, gun = {}, {}
+    local lf   = FighterController and FighterController.LocalFighter
+    local item = lf and lf.EquippedItem
+    local vm   = item and item.ViewModel
+    local ok, model = pcall(function() return vm and vm.Model end)
+    if not (ok and typeof(model) == "Instance") then return arms, gun end
+    for _, d in model:GetDescendants() do
+        if d:IsA("BasePart") and d.Transparency < 1 then
+            if string.find(string.lower(d.Name), "arm", 1, true) then
+                arms[#arms + 1] = d
+            else
+                gun[#gun + 1] = d
+            end
+        end
+    end
+    return arms, gun
+end
+
+getgenv().__wvLogWeaponParts = function()
+    local arms, gun = resolveViewModelGroups()
+    print(("[ElixU] Weapon Visuals: %d arm-group part(s), %d gun-group part(s)"):format(#arms, #gun))
+    for _, p in arms do print("  [ARM] " .. p:GetFullName()) end
+    for _, p in gun do print("  [GUN] " .. p:GetFullName()) end
+    if #arms == 0 and #gun == 0 then
+        print("[ElixU] nothing resolved — EquippedItem.ViewModel.Model wasn't found; equip a weapon first")
+    end
+end
+
+local chamsOriginal, chamsStrippedTex = {}, {}
+
+-- Gradient is a position-based blend across the WHOLE group (every part's height within the
+-- group's own bounding range decides how far toward Color2 it sits), since a single BasePart
+-- can't be given a two-color gradient without a texture asset. GradientAnimate scrolls that
+-- blend over time. Rainbow overrides both with a single cycling hue. Pulse animates
+-- Transparency instead of Color, so it stacks with either.
+local function wvChamColor(part, cfg, minY, maxY)
+    if cfg.Rainbow then
+        return Color3.fromHSV((tick() * cfg.RainbowSpeed * 0.15) % 1, 1, 1)
+    end
+    if cfg.Gradient then
+        local t = (maxY > minY) and (part.Position.Y - minY) / (maxY - minY) or 0.5
+        if cfg.GradientAnimate then t = (t + tick() * cfg.GradientSpeed * 0.25) % 1 end
+        return cfg.Color:Lerp(cfg.Color2, t)
+    end
+    return cfg.Color
+end
+
+local function wvChamTransparency(cfg)
+    if not cfg.Pulse then return cfg.Transparency end
+    local pulse = 0.5 + 0.5 * math.sin(tick() * cfg.PulseSpeed)
+    return math.clamp(cfg.Transparency + pulse * (1 - cfg.Transparency) * 0.5, 0, 0.95)
+end
+
+local function wvApplyChams(parts, cfg)
+    local minY, maxY = math.huge, -math.huge
+    if cfg.Enabled and cfg.Gradient then
+        for _, part in parts do
+            local y = part.Position.Y
+            if y < minY then minY = y end
+            if y > maxY then maxY = y end
+        end
+    end
+    for _, part in parts do
+        if cfg.Enabled then
+            if not chamsOriginal[part] then
+                local ok, mat, col, trans = pcall(function() return part.Material, part.Color, part.Transparency end)
+                chamsOriginal[part] = ok and { Material = mat, Color = col, Transparency = trans } or false
+            end
+            pcall(function()
+                part.Material     = CHAMS_MATERIALS[cfg.Material] or Enum.Material.ForceField
+                part.Color        = wvChamColor(part, cfg, minY, maxY)
+                part.Transparency = wvChamTransparency(cfg)
+            end)
+            for _, child in part:GetChildren() do
+                if child:IsA("Decal") or child:IsA("Texture") then
+                    if cfg.StripTextures then
+                        if chamsStrippedTex[child] == nil then chamsStrippedTex[child] = child.Transparency end
+                        pcall(function() child.Transparency = 1 end)
+                    elseif chamsStrippedTex[child] ~= nil then
+                        pcall(function() child.Transparency = chamsStrippedTex[child] end)
+                        chamsStrippedTex[child] = nil
+                    end
+                end
+            end
+        elseif chamsOriginal[part] then
+            local o = chamsOriginal[part]
+            if o then
+                pcall(function()
+                    part.Material, part.Color, part.Transparency = o.Material, o.Color, o.Transparency
+                end)
+            end
+            chamsOriginal[part] = nil
+        end
+    end
+end
+
+local wvChamsLastArms, wvChamsLastGun = {}, {}
+runS.Heartbeat:Connect(function()
+    local cham = getgenv().Config.WeaponVisuals.Chams
+    local arms, gun = resolveViewModelGroups()
+    wvApplyChams(arms, cham.Hand)
+    wvApplyChams(gun, cham.Gun)
+    for _, part in wvChamsLastArms do
+        if part.Parent and not table.find(arms, part) and chamsOriginal[part] then
+            local o = chamsOriginal[part]
+            pcall(function() part.Material, part.Color, part.Transparency = o.Material, o.Color, o.Transparency end)
+            chamsOriginal[part] = nil
+        end
+    end
+    for _, part in wvChamsLastGun do
+        if part.Parent and not table.find(gun, part) and chamsOriginal[part] then
+            local o = chamsOriginal[part]
+            pcall(function() part.Material, part.Color, part.Transparency = o.Material, o.Color, o.Transparency end)
+            chamsOriginal[part] = nil
+        end
+    end
+    wvChamsLastArms, wvChamsLastGun = arms, gun
+end)
+
+
+
+local function fireAt(item, originCF, targetHead, aimWorldPos)
+
+    local aimCF              = CFrame.lookAt(originCF.Position, aimWorldPos)
+    local targetCF           = targetHead.CFrame
+    local objSpaceHeadOffset = targetHead.CFrame:ToObjectSpace(CFrame.new(aimWorldPos))
+
+    local cameradata = {}
+    cameradata[utf8.char(1)] = {
+        [utf8.char(0)] = util:EncodeCFrame(aimCF),
+        [utf8.char(1)] = util:EncodeCFrame(targetCF),
+        [utf8.char(2)] = targetHead,
+        [utf8.char(3)] = util:EncodeCFrame(objSpaceHeadOffset),
+    }
+
+    repS.Remotes.Replication.Fighter.UseItem:FireServer(
+        item:Get("ObjectID"),
+        enum:ToEnum("StartShooting"),
+        cameradata,
+        nil
+    )
+end
+
+-- ── Orbit step ──────────────────────────────────────────
+-- Moves our HumanoidRootPart in a circle around targetRoot
+-- server-side position for the duration of one frame, then
+-- restores it (same desync trick as before, extended).
+local function applyOrbit(myRoot, targetRoot, dt)
+    local cfg = getgenv().Config.Orbit
+    if not cfg.Enabled then return nil end
+
+    local dir = cfg.Reverse and -1 or 1
+    orbitAngle = orbitAngle + cfg.Speed * dt * dir
+
+    local offset = Vector3.new(
+        math.cos(orbitAngle) * cfg.Radius,
+        cfg.Height,
+        math.sin(orbitAngle) * cfg.Radius
+    )
+    local orbitPos = targetRoot.Position + offset
+    return CFrame.new(orbitPos, targetRoot.Position)
+end
+
+-- ═══════════════════════════════════════════════════════
+--  MELEE REACH — standalone (Ragebot off)
+--  Called from the main Heartbeat after the position spoof so it shares spoofState.
+--  Ragebot on: this does nothing, the ragebot loop uses the same reach settings.
+-- ═══════════════════════════════════════════════════════
+local meleeLastSwing = 0
+
+local function pickMeleeTarget(fromPos, maxDist)
+    local bestP, bestRoot, bestHead, bestDist = nil, nil, nil, maxDist
+    for _, player in plrs:GetPlayers() do
+        if not isEnemy(player) or deflecting[player] or isInVoid(player) then continue end
+        local pChar = player.Character
+        local pRoot = pChar and pChar:FindFirstChild("HumanoidRootPart")
+        local pHead = pChar and pChar:FindFirstChild("Head")
+        local pHum  = pChar and pChar:FindFirstChildWhichIsA("Humanoid")
+        if not (pRoot and pHead and pHum and pHum.Health > 0) then continue end
+        local d = (pRoot.Position - fromPos).Magnitude
+        if d <= bestDist then bestDist, bestP, bestRoot, bestHead = d, player, pRoot, pHead end
+    end
+    return bestP, bestRoot, bestHead
+end
+
+local function meleeReachStep(myRoot)
+    local mr = getgenv().Config.MeleeReach
+    if not mr.Enabled or getgenv().Config.Enabled or not myRoot then return end
+
+    local isMelee, item, heldName = equippedMelee()
+    if not isMelee then return end
+    if mr.Trigger == "On Click"
+        and (not uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) or uis:GetFocusedTextBox()) then
+        return
+    end
+
+    local now = tick()
+    if now - meleeLastSwing < mr.SwingInterval then return end
+    local okCd, cd = pcall(function() return item._attack_cooldown end)
+    if okCd and type(cd) == "number" and math.abs(cd - now) < 600 and now < cd then return end
+
+    local realPos = spoofState and spoofState.cf.Position or myRoot.Position
+    local targetPlayer, tRoot, tHead = pickMeleeTarget(realPos, mr.Distance)
+    if not targetPlayer then return end
+
+    local strikePos
+    if getgenv().Config.AlwaysBackstab and heldName == "Knife" then
+        strikePos = backstabPos(tRoot, mr.StrikeDistance, mr.StrikeHeight)
+    else
+        local from = myRoot.Position - tRoot.Position
+        local flat = Vector3.new(from.X, 0, from.Z)
+        local dir  = flat.Magnitude > 1e-3 and flat.Unit or -tRoot.CFrame.LookVector
+        strikePos = tRoot.Position + dir * mr.StrikeDistance + Vector3.new(0, mr.StrikeHeight, 0)
+    end
+    if not isSafeSpoofPos(strikePos, { Position = realPos }) then return end
+    local strikeCF = CFrame.lookAt(strikePos, tHead.Position)
+
+    if not spoofState then
+        spoofState = { root = myRoot, cf = myRoot.CFrame, vel = myRoot.Velocity, rotVel = myRoot.RotVelocity }
+        runS:BindToRenderStep("__restore", 101, restoreSpoof)
+    end
+    myRoot.CFrame = strikeCF
+
+    local jitter = Vector3.new((math.random() - 0.5) * 0.1, (math.random() - 0.5) * 0.1, (math.random() - 0.5) * 0.1)
+    fireAt(item, strikeCF, tHead, tHead.Position + jitter)
+    meleeLastSwing = now
+end
+
+-- ═══════════════════════════════════════════════════════
+--  HEARTBEAT
+-- ═══════════════════════════════════════════════════════
+local lastDt = 0
+
+tickerHook = function(targetPlayer)
+    local cfg = getgenv().Config
+    if not targetPlayer then
+        if tick() < panicUntil then
+            return "Random Rage", (panicWho and panicWho.Name or "someone")
+                .. " teleported on top of us: breaking away, ragebot paused"
+        end
+        for p, rd in rbDetect do
+            if p.Parent and rd.inVoid and rd.class ~= "Normal Player" then
+                return rd.class, p.Name .. " is hiding in the void: holding fire, waiting for the pop"
+            end
+        end
+        return nil, nil
+    end
+
+    local cls = getRageClass(targetPlayer)
+    local detail
+    if not cfg.Enabled then
+        detail = "ragebot off: tracking only"
+    elseif deflecting[targetPlayer] then
+        detail = "holding fire: target is deflecting"
+    elseif lastShot and tick() - lastShot.t < 0.5 then
+        if lastShot.kind == "burst" then
+            local why = ({
+                ["Kicia User"]  = "spreading shots 1 frame apart to avoid a request-count spike",
+                ["UE User"]     = "burst on desync offsets + measured-velocity lead",
+                ["SLYNC User"]  = "void-pop ambush, throttle bypassed, burst + lead",
+                ["Random Rage"] = "unknown pattern: full burst, lead and desync offsets",
+            })[cls] or "burst"
+            detail = string.format("%s | x%d shots, lead %.2f studs%s", why, lastShot.n, lastShot.lead,
+                lastShot.ambush and ", AMBUSH" or "")
+        else
+            detail = cfg.Hardcore and string.format("hardcore: %d head shots per frame, cooldown ignored", lastShot.n)
+                or (cfg.FireRate == 0) and "fast: 1 head shot per frame" or "single head shot, small spread"
+        end
+    else
+        detail = "waiting for weapon cooldown"
+    end
+
+    if tick() - lastAutoSwitchAt < 2 then
+        detail = detail .. " | AUTO SWITCH: " .. lastAutoSwitchWhy .. " -> secondary"
+    end
+    if lastEvade and tick() - lastEvade.t < 0.4 then
+        detail = detail .. string.format(" | EVADING %s: %s", tostring(lastEvade.kind), lastEvade.mode)
+    end
+    if isKnifeUser(targetPlayer) then
+        detail = detail .. string.format(" | KNIFE: parked %g studs above, orbit off", cfg.KnifeSafeHeight or 6)
+    elseif cfg.MeleeReach and meleeReachWithRagebot() then
+        detail = detail .. string.format(" | MELEE REACH: striking from %g studs, targets up to %g", cfg.MeleeReach.StrikeDistance, cfg.MeleeReach.Distance)
+    elseif cfg.Orbit and cfg.Orbit.Enabled then
+        detail = detail .. string.format(" | orbit r=%g @%g rad/s", cfg.Orbit.Radius, cfg.Orbit.Speed)
+    end
+    if cfg.MeleeReach.Enabled and not cfg.Enabled and tick() - meleeLastSwing < 0.5 then
+        detail = detail .. string.format(" | MELEE REACH: swung from %g studs", cfg.MeleeReach.StrikeDistance)
+    end
+    return cls, detail
+end
+
+runS.Heartbeat:Connect(function(dt)
+    lastDt = dt
+    updateDeflection()
+
+    local targetPlayer, targetRoot, targetHead = getClosestTarget()
+
+    -- A restore that never ran (two Heartbeats in one frame) must be undone before anything else
+    if spoofState then restoreSpoof() end
+
+    local myRoot = lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart")
+    local knife  = targetPlayer ~= nil and isKnifeUser(targetPlayer)
+
+    -- ── Self-preservation gate: just took damage, or health is below the floor ─
+    local safety      = getgenv().Config.Safety
+    local safetyBlock = false
+    if safety and safety.Enabled then
+        if tick() < holdOffUntil then safetyBlock = true end
+        if not safetyBlock and safety.MinHealthPercent > 0 then
+            local ownHum = lplr.Character and lplr.Character:FindFirstChildWhichIsA("Humanoid")
+            if ownHum and ownHum.MaxHealth > 0 and (ownHum.Health / ownHum.MaxHealth * 100) <= safety.MinHealthPercent then
+                safetyBlock = true
+            end
+        end
+    end
+
+    -- ── Panic retreat: a hostile teleport just landed next to us, override everything else this frame ─
+    local panicActive = tick() < panicUntil
+    if panicActive and myRoot then
+        local cfgTP = getgenv().Config.TPThreat
+        local step  = panicAwayDir * cfgTP.RetreatSpeed * dt
+        local panicPos = myRoot.Position + step
+        local ok = isSafeSpoofPos(panicPos, myRoot, SPOOF_GROUND_RAY, cfgTP.RetreatSpeed * cfgTP.RetreatTime + 40)
+        if ok then
+            spoofState = { root = myRoot, cf = myRoot.CFrame, vel = myRoot.Velocity, rotVel = myRoot.RotVelocity }
+            myRoot.CFrame = CFrame.new(panicPos, panicPos + panicAwayDir)
+            runS:BindToRenderStep("__restore", 101, restoreSpoof)
+        end
+        updateBar(nil)
+        lastEvade = { t = tick(), mode = "panic", kind = panicWho and panicWho.Name or "?" }
+        updateTicker(nil)
+        return
+    end
+
+    -- ── Base desync position ─────────────────────────────
+    -- Skipped entirely while safetyBlock is set: no desync, no orbit, no melee reach, so our
+    -- server position stays exactly where our screen shows it, which is the only position we
+    -- can actually see and react from.
+    local desyncCF = nil
+    local moveCF   = nil
+    local backstabOn = getgenv().Config.AlwaysBackstab and weHaveKnifeEquipped()
+    if not safetyBlock then
+        if targetRoot and targetHead then
+            local desyncPos
+            if backstabOn then
+                desyncPos = backstabPos(targetRoot, getgenv().Config.MeleeReach.StrikeDistance)
+            elseif knife then
+                desyncPos = (targetRoot.CFrame * CFrame.new(0, getgenv().Config.KnifeSafeHeight or 6, 0)).Position
+            else
+                desyncPos = (targetRoot.CFrame * CFrame.new(0, 1, 2)).Position
+            end
+            desyncCF = CFrame.lookAt(desyncPos, targetHead.Position)
+        end
+
+        -- ── Orbit overrides desync, except against knife users or an Always Backstab hit ─
+        -- (orbiting at radius 7 put us inside backstab reach and threw away the knife-safe spot;
+        -- Always Backstab wants the fixed behind-the-back spot, not an orbiting one)
+        moveCF = desyncCF
+        if targetRoot and myRoot and not knife and not backstabOn then
+            local orbitCF = applyOrbit(myRoot, targetRoot, dt)
+            if orbitCF then moveCF = orbitCF end
+        end
+
+        -- ── Melee reach: the swing is sent from StrikeDistance studs away from the target ─
+        -- Keeps the orbit direction when there is one, or goes behind the target's back when
+        -- Always Backstab applies. Knife-wielding TARGETS still keep the parked-above spot,
+        -- since that guards against their own backstab on us.
+        local mr = getgenv().Config.MeleeReach
+        if meleeReachWithRagebot() and targetRoot and targetHead and myRoot and not knife then
+            local strikePos
+            if backstabOn then
+                strikePos = backstabPos(targetRoot, mr.StrikeDistance, mr.StrikeHeight)
+            else
+                local from = (moveCF and moveCF.Position or myRoot.Position) - targetRoot.Position
+                local flat = Vector3.new(from.X, 0, from.Z)
+                local dir  = flat.Magnitude > 1e-3 and flat.Unit or -targetRoot.CFrame.LookVector
+                strikePos = targetRoot.Position + dir * mr.StrikeDistance + Vector3.new(0, mr.StrikeHeight, 0)
+            end
+            moveCF = CFrame.lookAt(strikePos, targetHead.Position)
+        end
+    end
+
+    -- ── Never spoof somewhere unsafe: fall back to desync spot, else don't move ─
+    if moveCF and myRoot and not isSafeSpoofPos(moveCF.Position, myRoot) then
+        if desyncCF and moveCF ~= desyncCF and isSafeSpoofPos(desyncCF.Position, myRoot) then
+            moveCF = desyncCF
+        else
+            moveCF = nil
+        end
+    end
+
+    -- ── Hazard evasion: runs after the ground-safety check on purpose (a sky hide has no ground below) ─
+    local evadeMode = nil
+    if myRoot then
+        local evCF, mode, kind = evadeHazards(moveCF, myRoot, targetRoot)
+        if mode then
+            evadeMode = mode
+            lastEvade = { t = tick(), mode = mode, kind = kind }
+            if getgenv().Config.Hazard.Debug and tick() - (evadeDebugAt or 0) > 0.25 then
+                evadeDebugAt = tick()
+                print(string.format("[ElixU evade] mode=%s hazard=%s shift=%.1f realY=%.1f newY=%.1f",
+                    mode, tostring(kind), (evCF and (evCF.Position - myRoot.Position).Magnitude) or 0,
+                    myRoot.Position.Y, evCF and evCF.Position.Y or 0))
+            end
+            if mode ~= "trapped" then moveCF = evCF end
+        end
+    end
+
+    -- ── Apply position spoof for one frame ───────────────
+    if moveCF and myRoot then
+        spoofState = { root = myRoot, cf = myRoot.CFrame, vel = myRoot.Velocity, rotVel = myRoot.RotVelocity }
+        myRoot.CFrame = moveCF
+        runS:BindToRenderStep("__restore", 101, restoreSpoof)
+    end
+
+    updateBar(targetPlayer)
+    updateTicker(targetPlayer)
+
+    if evadeMode == nil and not safetyBlock then meleeReachStep(myRoot) end
+
+    if not getgenv().Config.Enabled then return end
+    if safetyBlock and getgenv().Config.Safety.HoldFire then return end
+    if evadeMode == "hide" and not getgenv().Config.Hazard.FireWhileHidden then return end
+    if not targetPlayer or not targetHead or not targetRoot then return end
+    if deflecting[targetPlayer] then
+        if getgenv().Config.AIRagebot.Enabled then
+            holdOffUntil = math.max(holdOffUntil, tick() + getgenv().Config.AIRagebot.DefensiveHoldOff)
+        end
+        return
+    end
+    if not lplr.Character or not lplr.Character:FindFirstChild("HumanoidRootPart") then return end
+    if not FighterController or not FighterController.LocalFighter then return end
+    local item = FighterController.LocalFighter.EquippedItem
+    if not item then return end
+
+    -- ── Cooldown gate: read actual weapon inner cooldown ──
+    -- Kicia samples item.Inner._shoot_cooldown to track when
+    -- the weapon is ready. We do the same so we fire the
+    -- exact frame the cooldown clears — no polling lag.
+    local itemInner    = rawget(item, "Inner") or (type(item.Inner) ~= "function" and item.Inner) or nil
+    local innerCooldown = itemInner and tonumber(rawget(itemInner, "_shoot_cooldown")) or nil
+
+    -- If we can read the inner cooldown, use it; otherwise
+    -- fall back to the config FireRate timer.
+    local innerReady = true
+    -- Only trust the value if it looks like a tick() timestamp, and never let it block for more than 2s.
+    if innerCooldown and math.abs(innerCooldown - tick()) < 600 then
+        innerReady = tick() >= innerCooldown
+        if innerReady then
+            innerBlockedSince = nil
+        else
+            innerBlockedSince = innerBlockedSince or tick()
+            if tick() - innerBlockedSince > 2 then innerReady = true end
+        end
+    else
+        innerBlockedSince = nil
+    end
+
+    local ambush = isLikelyRagebotter(targetPlayer) and recentlyPopped(targetPlayer)
+    local configReady = ambush or (tick() - lastFire >= getgenv().Config.FireRate)
+
+    local hardcore = getgenv().Config.Hardcore == true
+    local hcRounds = hardcore and math.clamp(math.floor(tonumber(getgenv().Config.HardcoreShots) or 1), 1, 30) or 1
+
+    -- AI Ragebot: finish a near-dead target faster, on top of whatever Hardcore already set.
+    local ai = getgenv().Config.AIRagebot
+    if ai.Enabled then
+        local pHum = targetPlayer.Character and targetPlayer.Character:FindFirstChildWhichIsA("Humanoid")
+        if pHum and pHum.MaxHealth > 0 and (pHum.Health / pHum.MaxHealth * 100) <= ai.FinishHealthPercent then
+            hcRounds = math.clamp(hcRounds * math.max(ai.FinishBurstMultiplier, 1), 1, 30)
+        end
+    end
+
+    if not hardcore and not (innerReady and configReady) then return end
+    lastFire = tick()
+
+    local originCF = moveCF or CFrame.new(targetRoot.Position)
+    local cfg      = getgenv().Config.AntiRagebot
+
+    -- ── Anti-ragebot multi-hitbox burst ─────────────────
+    -- Against Kicia / UE / any ragebot user:
+    --   • Fire at N desync offset positions per cycle.
+    --   • For UE targets: prepend a velocity-lead offset.
+    --     UE fires on a fixed frame budget so the target's
+    --     real hitbox leads their rendered position by their
+    --     velocity * one frame. We predict that lead and
+    --     add it to every burst shot so we're aiming where
+    --     they'll be, not where they were.
+    --   • Each shot deferred one frame apart (Kicia count gate).
+    if cfg.Enabled and cfg.MultiHitbox and isLikelyRagebotter(targetPlayer) then
+        -- velocity lead: one frame of movement prediction
+        local frameTime  = lastDt > 0 and lastDt or (1/60)
+        local velLead    = getMeasuredVelocity(targetPlayer) * frameTime
+
+        local offsets = cfg.DesyncOffsets
+        local burst   = math.min(cfg.BurstCount, #offsets)
+        for i = 1, burst do
+            local off        = offsets[i]
+            local snapHead   = targetHead
+            local snapOrigin = originCF
+            -- lead + desync offset stacked
+            local aimWorld   = snapHead.Position + off + velLead
+            if hardcore then
+                -- Hardcore: every offset goes out this frame, repeated hcRounds times
+                for _ = 1, hcRounds do fireAt(item, snapOrigin, snapHead, aimWorld) end
+            elseif i == 1 then
+                fireAt(item, snapOrigin, snapHead, aimWorld)
+            else
+                local delay = i - 1
+                task.delay(delay * (1/60), function()
+                    if not item or not snapHead or not snapHead.Parent then return end
+                    local lead = getMeasuredVelocity(targetPlayer) * frameTime
+                    fireAt(item, snapOrigin, snapHead, snapHead.Position + off + lead)
+                end)
+            end
+        end
+        lastShot = { t = tick(), kind = "burst", n = burst * hcRounds, lead = velLead.Magnitude, ambush = ambush }
+    else
+        -- ── Standard single fire with small random spread ─
+        for _ = 1, hcRounds do
+            local randomOffset = Vector3.new(
+                (math.random() - 0.5) * 0.1,
+                (math.random() - 0.5) * 0.1,
+                (math.random() - 0.5) * 0.1
+            )
+            fireAt(item, originCF, targetHead, targetHead.Position + randomOffset)
+        end
+        lastShot = { t = tick(), kind = "single", n = hcRounds, lead = 0, ambush = false }
+    end
+end)
